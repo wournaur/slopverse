@@ -10,6 +10,7 @@ button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline
 header,form,#profile,#network,#initiative,nav,#toggle,.line{display:flex;align-items:center}
 header{height:var(--bar);padding:0 30px;justify-content:space-between;background:#000}
 #profile{gap:12px;color:white}
+#spectator{color:var(--accent);font-size:14px;font-weight:600;border:1px solid #326365;background:#163031;border-radius:20px;padding:6px 12px}
 #portrait{width:60px;height:60px}
 #name{font-size:20px;height:30px}
 #health,#spellPoints{position:relative;width:min(360px,50vw - 165px);height:30px;border-radius:14px;background:#2a2e36;overflow:hidden;text-align:center;font:17px/30px "Segoe UI",sans-serif}

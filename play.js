@@ -51,6 +51,7 @@ function notice(text) {
 }
 let selectedId=null, labelStarted=0
 function controlledUnit(id){
+    if(!playerUnit) return null
     return board.units.find(u=>u.id===id && u.hp>0 && (u===playerUnit || u.summoner===playerUnit.id))
 }
 function showActor(fresh){
@@ -86,7 +87,7 @@ function status(connected) {
     live = connected
     document.body.classList.toggle("live",live)
     $("status").textContent = live ? "Connected" : "Waiting for DM"
-    input.disabled = $("send").disabled = $("speaker").disabled = !live || !!pending?.chat
+    input.disabled = $("send").disabled = $("speaker").disabled = !live || !playerUnit || !!pending?.chat
     if (!live) closeMenu()
 }
 function seatMessage(kind,actor){
@@ -118,7 +119,7 @@ function showChoices(){
                 claimTimer=setTimeout(()=>{
                     if(choosing==null) return
                     choosing=null
-                    if(table && !playerUnit) showChoices()
+                    if(table && !board) showChoices()
                 },4500)
                 showChoices()
             }
@@ -153,11 +154,19 @@ function receiveTable(next){
         return
     }
     if(next.claims[choosing]) choosing=null
+    const playable=next.units.filter(u=>u.playable)
+    const full=playable.length>0 && playable.every(u=>next.claims[u.id])
+    if(full || board?.session===next.session){
+        choosing=null
+        update(next,null)
+        return
+    }
+    board=null
     showChoices()
 }
 function waiting(){
     status(false)
-    if(!playerUnit){
+    if(!board){
         choosing=null
         $("tokens").hidden=true
         $("explain").textContent="Waiting for the DM to open the table."
@@ -205,7 +214,7 @@ function connect() {
     }
 }
 function send(kind, args={}) {
-    if (!live || pending || socket.readyState!==1) return
+    if (!live || !playerUnit || pending || socket.readyState!==1) return
     const nonce = hexBytes(crypto.getRandomValues(new Uint8Array(16)))
     const chat=kind==="chat" || kind==="ooc"
     const text = JSON.stringify({kind,...args,actor:chat?playerUnit.id:me.id,ticket,client,nonce,session:board.session,revision:board.revision})
@@ -452,7 +461,7 @@ function updateHealth(unit,fresh){
     }
 }
 function update(next,actor) {
-    const fresh = !board || next.session!==board.session
+    const fresh = !board || next.session!==board.session || actor?.id!==playerUnit?.id
     const previous = board
     if(fresh || next.cols!==previous.cols || next.rows!==previous.rows ||
        JSON.stringify(next.scenery)!==JSON.stringify(previous.scenery)) treeLayer=null
@@ -535,7 +544,7 @@ function update(next,actor) {
         else if(pending.kind==="move" || pending.kind==="dash") resumeMove=true
         pending=null
     }
-    if(!board.busy && resumeMove) {
+    if(me && !board.busy && resumeMove) {
         resumeMove=false
         if(me.moves.length) aim("move")
     }
@@ -556,13 +565,19 @@ function update(next,actor) {
     syncBursts(next,previous,fresh)
     syncGrapples(next,previous,fresh)
     updateHits(next,previous,fresh)
-    if(board.reaction===me.id){
+    if(me && board.reaction===me.id){
         if(board.redirect){
             if(target!=="deflect_projectile" && !pending) aim("deflect_projectile")
         }else if(menu!=="reaction" && aimOption()?.menu!=="reaction" && !pending) wheel("reaction")
     }else if(reopen) wheel("main")
-    showActor(fresh)
-    showSpeaker()
+    $("spectator").hidden=!!playerUnit
+    $("profile").hidden=$("compose").hidden=!playerUnit
+    if(playerUnit){
+        showActor(fresh)
+        showSpeaker()
+    }else{
+        speakerMenu(false)
+    }
     $("round").textContent="Round "+board.round
     const order=$("initiative")
     order.replaceChildren()
@@ -679,8 +694,8 @@ function zoom(old,now,z){
     redraw()
 }
 function scaleBy(k){
-    if(!me) return
-    const p=screen(pos(me))
+    if(!world || !board) return
+    const p=me?screen(pos(me)):[width/2,height/2]
     zoom(p,p,view.z*k)
 }
 $("in").onclick=()=>scaleBy(1.2)
@@ -794,14 +809,14 @@ function drawTokenInfo(u,p,radius,time,hit,selected){
         u.y===board.rows-1 || y+radius+19*zoom>height ? barY-(barHeight/2+9.5)*scale : y+radius+9.5*scale
     const barX=clamp(x,36*scale,width-36*scale)
     const left=hit?Math.max(0,1-elapsed/flashTime)**3:0
-    const hp=hit ? u.hp+(hit.hp-u.hp)*left : u.id===me.id && health ? health.value : u.hp
+    const hp=hit ? u.hp+(hit.hp-u.hp)*left : u.id===me?.id && health ? health.value : u.hp
     const temp=(u.temp??0)*(1-left)+(hit?.temp??0)*left
     const ratio=clamp(hp/Math.max(1,u.max),0,1)
     const color=ratio>=.9999?"#2ecc71":ratio>.5?"#f1c40f":ratio>.15?"#e67e22":"#e74c3c"
     ctx.save()
     const bars=[[barY,Math.round(hp)+"/"+u.max+(Math.round(temp)?" ("+Math.round(temp)+")":""),color,ratio,Math.min(1,temp/u.max)]]
     if(u.spellPoints){
-        const sp=u.id===me.id && spellHealth ? spellHealth.value : u.spellPoints.value
+        const sp=u.id===me?.id && spellHealth ? spellHealth.value : u.spellPoints.value
         bars.push([barY+extra*scale,Math.round(sp)+"/"+u.spellPoints.max,"#3489f5",sp/u.spellPoints.max,0])
     }
     ctx.setTransform(dpr*scale,0,0,dpr*scale,barX*dpr,barY*dpr)
@@ -935,7 +950,7 @@ function drawActionFloater(ctx,time,bounds,f,level){
     if(scale<.02 || x<0 || x>width || y<0 || y>height) return
     const rise=f.rise*(1-(1-elapsed/f.duration)**2)
     const gap=(selectedId===f.id && !menu) || hitVisuals.has(f.id) ? 46 : 24
-    const wheelSpace=menu && f.id===me.id ? wheelRadius()+24*zoom : 0
+    const wheelSpace=menu && f.id===me?.id ? wheelRadius()+24*zoom : 0
     const offset=Math.max(radius*view.z+gap*zoom,wheelSpace)+level*announcementStack*zoom
     const below=y<offset+(f.rise+22)*zoom && y<height/2
     const cy=below ? y+offset+(18+rise)*zoom : y-offset-rise*zoom
@@ -1011,7 +1026,7 @@ function draw(time){
         floaters.clearRect(0,0,floaters.canvas.width,floaters.canvas.height)
         floatersDirty=false
     }
-    if(!world || !me) return
+    if(!world || !board) return
     ctx.setTransform(dpr,0,0,dpr,0,0)
     ctx.clearRect(0,0,width,height)
     ctx.translate(view.x,view.y)
@@ -1161,7 +1176,7 @@ function draw(time){
         tokenBounds.push([...p,u.echo && !u.hp ? 0 : radius])
         if(!radius) continue
         ctx.globalAlpha=u.echo?(u.hp ? .68 : 0):u.hp && !u.burrow?1:.35
-        if(u.id===me.id){
+        if(u.id===me?.id){
             ctx.strokeStyle="#8ce5cf"
             ctx.lineWidth=2
             circle(p,radius);ctx.stroke()
@@ -1294,7 +1309,7 @@ function positionWheel(hovered=null){
     }
 }
 function wheel(which){
-    if(!live || (board.busy && which!=="reaction") || pending || !me.hp) return
+    if(!live || !me || (board.busy && which!=="reaction") || pending || !me.hp) return
     canvas.style.cursor="grab"
     selectToken(me.id)
     menu=which
@@ -1353,6 +1368,7 @@ function aim(key){
     redraw()
 }
 function aimOption(){
+    if(!me) return null
     return me.attacks.find(a=>a.key===target)??me.powers?.find(a=>a.key===target && a.aim)
 }
 function cancelAim(){
