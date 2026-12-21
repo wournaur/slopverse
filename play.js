@@ -17,7 +17,9 @@ const invite = new URLSearchParams(location.hash.slice(1))
 const room = invite.get("room"), ticket = invite.get("ticket")
 const hexBytes=bytes=>Array.from(bytes,x=>x.toString(16).padStart(2,"0")).join("")
 const client=hexBytes(crypto.getRandomValues(new Uint8Array(16)))
-let receipt, table, choosing=null, claimTimer
+const seatKey="dmtools.lastSeat."+room
+let receipt, table, choosing=null, claimTimer, previousSeat
+try{previousSeat=sessionStorage.getItem(seatKey)}catch{}
 const local = location.origin === "http://127.0.0.1:18437"
 const images = new Map(), pointers = new Map()
 let socket, board, playerUnit, me, live = false, pending, menu, target, pan, pinch, animation, toast, reconnect
@@ -134,21 +136,31 @@ function showChoices(){
     }
     for(const button of old.values()) button.remove()
 }
+function leaveBoard(){
+    $("sheet").close()
+    playerUnit=me=board=pending=choosing=null
+    input.value=""
+    $("profile").disabled=true
+    $("join").hidden=false
+    status(false)
+}
 function receiveTable(next){
     table=next
     const actor=next.units.find(u=>u.playable && next.claims?.[u.id]===receipt)
     if(actor){
+        if(!playerUnit && choosing!==actor.id){
+            seatMessage("release")
+            return
+        }
+        if(!playerUnit){
+            previousSeat=receipt
+            try{sessionStorage.setItem(seatKey,receipt)}catch{}
+        }
         choosing=null
         update(next,actor)
         return
     }
-    if(playerUnit){
-        $("sheet").close()
-        playerUnit=me=board=pending=null
-        input.value=""
-        $("profile").disabled=true
-        status(false)
-    }
+    if(playerUnit) leaveBoard()
     if(!next.claims){
         $("explain").textContent="Waiting for the DM to update the host."
         return
@@ -156,7 +168,8 @@ function receiveTable(next){
     if(next.claims[choosing]) choosing=null
     const playable=next.units.filter(u=>u.playable)
     const full=playable.length>0 && playable.every(u=>next.claims[u.id])
-    if(full || board?.session===next.session){
+    const returning=previousSeat && Object.values(next.claims).includes(previousSeat)
+    if((full && !returning) || board?.session===next.session){
         choosing=null
         update(next,null)
         return
@@ -174,7 +187,17 @@ function waiting(){
 }
 setInterval(()=>{if(playerUnit) seatMessage("keep")},4000)
 document.addEventListener("visibilitychange",()=>{if(playerUnit) seatMessage("keep")})
-window.addEventListener("pagehide",()=>seatMessage("release"))
+window.addEventListener("pagehide",()=>{
+    clearTimeout(reconnect)
+    seatMessage("release")
+    if(socket){
+        socket.onclose=null
+        socket.close()
+    }
+})
+window.addEventListener("pageshow",event=>{
+    if(event.persisted) location.reload()
+})
 function connect() {
     const url = local ? "ws://127.0.0.1:18437/play" : "wss://vtt-relay.slopverse.workers.dev/ws/"+room+"?role=player"
     socket = new WebSocket(url)
@@ -208,6 +231,7 @@ function connect() {
         }
     }
     socket.onclose = () => {
+        if(board) leaveBoard()
         waiting()
         clearTimeout(reconnect)
         reconnect=setTimeout(connect,2500)
@@ -588,6 +612,7 @@ function update(next,actor) {
         order.append(slot)
     }
 
+    syncSpeech(next.speech??[])
     chatHistory()
     redraw()
 }
@@ -940,6 +965,45 @@ function announceAction(event){
     actionFloaters.unshift({...event,at:performance.now()})
     redraw()
 }
+const speech=new Map()
+function syncSpeech(lines){
+    for(const [id,bubble] of speech){
+        if(!lines.some(line=>line.id===id && line.started===bubble.started)){
+            bubble.element.remove()
+            speech.delete(id)
+        }
+    }
+    for(const line of lines){
+        if(speech.has(line.id)) continue
+        const element=node("div",line.text,"speech")
+        $("floaters").before(element)
+        speech.set(line.id,{...line,element,until:performance.now()+1000*line.remaining})
+    }
+}
+function drawSpeech(bounds,time){
+    for(const [id,bubble] of speech){
+        const index=board.units.findIndex(u=>u.id===id)
+        const el=bubble.element
+        if(index<0 || time>=bubble.until){
+            el.remove()
+            speech.delete(id)
+            continue
+        }
+        redraw()
+        const [px,py,r]=bounds[index]
+        const [x,y]=screen([px,py])
+        el.hidden=!r || x<0 || x>width || y<0 || y>height
+        if(el.hidden) continue
+        let gap=r*view.z+9
+        if(menu && me?.id===id) gap=Math.max(gap,wheelRadius()+10)
+        else if(selectedId===id || hitVisuals.has(id)) gap+=40*clamp(view.z,1,2)
+        const w=el.offsetWidth,h=el.offsetHeight
+        const top=y-gap-h<0?y+gap:y-gap-h
+        el.style.left=clamp(x-w/2,4,width-w-4)+"px"
+        el.style.top=clamp(top,0,height-h)+"px"
+        el.style.opacity=clamp((bubble.until-time)/(1000*bubble.fade),0,1)
+    }
+}
 function drawActionFloater(ctx,time,bounds,f,level){
     const elapsed=Math.max(0,(time-f.at)/1000)
     redraw()
@@ -1248,6 +1312,7 @@ function draw(time){
         levels.set(f.id,level+1)
         j++
     }
+    drawSpeech(tokenBounds,time)
     floatersDirty=!!(actionFloaters.length || resultFloater)
     if(resultFloater) drawResultFloater(floaters,time)
     if(menu) positionWheel()
