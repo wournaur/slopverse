@@ -1,0 +1,1480 @@
+"use strict"
+const $ = id => document.getElementById(id)
+const canvas = document.querySelector("canvas")
+const ctx = canvas.getContext("2d")
+const floaters = $("floaters").getContext("2d")
+const form = $("compose")
+const nameKey="dmtools.playerName"
+let playerName="", ooc=false
+function initials(name){
+    const words=name.split(/\s+/)
+    const first=Array.from(words[0])[0]
+    const last=words.length>1?Array.from(words.at(-1))[0]:""
+    return Array.from((first+last).toUpperCase()).slice(0,2).join("")
+}
+const input = form.querySelector("input")
+const invite = new URLSearchParams(location.hash.slice(1))
+const room = invite.get("room"), ticket = invite.get("ticket")
+const hexBytes=bytes=>Array.from(bytes,x=>x.toString(16).padStart(2,"0")).join("")
+const client=hexBytes(crypto.getRandomValues(new Uint8Array(16)))
+let receipt, table, choosing=null, claimTimer
+const local = location.origin === "http://127.0.0.1:18437"
+const images = new Map(), pointers = new Map()
+let socket, board, playerUnit, me, live = false, pending, menu, target, pan, pinch, animation, toast, reconnect
+let width, height, dpr, world, mapWidth, mapHeight, lastSeen = 0, chatCount = -1
+const view = {x:0, y:0, z:1}
+const R = 40 / Math.sqrt(3), step = 1.5 * R
+const center = (x,y) => [R+x*step,20+40*y+20*(x%2)]
+const pos = u => u.center ?? center(u.x,u.y)
+const screen = ([x,y]) => [view.x+x*view.z,view.y+y*view.z]
+const point = ([x,y]) => [(x-view.x)/view.z,(y-view.y)/view.z]
+const distance = (a,b) => Math.hypot(a[0]-b[0],a[1]-b[1])
+const clamp = (v,lo,hi) => Math.max(lo,Math.min(hi,v))
+const mobile = () => width < 760 || height < 460
+function node(tag, text, cls) {
+    const e = document.createElement(tag)
+    if (text != null) e.textContent = text
+    if (cls) e.className = cls
+    return e
+}
+function avatar(e, key) {
+    const image = images.get(key)
+    e.hidden = !image
+    if (image && e.src !== image.src) e.src = image.src
+    return e
+}
+function notice(text) {
+    $("notice").textContent = text
+    $("notice").hidden = false
+    clearTimeout(toast)
+    toast = setTimeout(()=> $("notice").hidden = true, 3000)
+}
+let selectedId=null, labelStarted=0
+function controlledUnit(id){
+    return board.units.find(u=>u.id===id && u.hp>0 && (u===playerUnit || u.summoner===playerUnit.id))
+}
+function showActor(fresh){
+    $("name").textContent=me.name
+    updateHealth(me,fresh)
+    $("profile").disabled=!me.sheet
+    if(fresh || !me.sheet) $("sheet").close()
+    if($("sheet").open) renderSheet(sheetTab)
+    avatar($("portrait"),me.portrait)
+}
+function selectToken(id){
+    if(selectedId!==id) labelStarted=performance.now()
+    selectedId=id
+    if(playerUnit && board.reaction==null){
+        const actor=controlledUnit(id)??playerUnit
+        if(actor!==me){
+            me=actor
+            showActor(true)
+        }
+    }
+    redraw()
+}
+let aimPoints=[], reactionStart=0
+function closeMenu() {
+    aimPoints=[]
+    if(menu) labelStarted=performance.now()
+    menu = target = null
+    canvas.style.cursor="grab"
+    $("wheel").hidden = true
+    redraw()
+}
+function status(connected) {
+    live = connected
+    document.body.classList.toggle("live",live)
+    $("status").textContent = live ? "Connected" : "Waiting for DM"
+    input.disabled = $("send").disabled = $("speaker").disabled = !live || !!pending?.chat
+    if (!live) closeMenu()
+}
+function seatMessage(kind,actor){
+    if(!table || socket?.readyState!==1) return
+    socket.send(JSON.stringify({kind,actor,client,ticket,session:table.session,hidden:document.hidden,playerName:kind==="claim"?playerName:undefined}))
+}
+function showChoices(){
+    const row=$("tokens")
+    const available=table.units.filter(u=>u.playable)
+    $("join").hidden=false
+    $("join").classList.add("picking")
+    $("explain").textContent=available.length?"":"Waiting for playable characters."
+    row.hidden=!available.length
+    const old=new Map(Array.from(row.children,b=>[b.dataset.id,b]))
+    for(const u of available){
+        const id=String(u.id)
+        let button=old.get(id)
+        if(!button){
+            button=node("button")
+            button.dataset.id=id
+            const img=node("img")
+            img.alt=""
+            button.append(img,node("div"),node("span"))
+            button.onclick=()=>{
+                if(choosing!=null || table.claims[id]) return
+                choosing=u.id
+                seatMessage("claim",u.id)
+                clearTimeout(claimTimer)
+                claimTimer=setTimeout(()=>{
+                    if(choosing==null) return
+                    choosing=null
+                    if(table && !playerUnit) showChoices()
+                },4500)
+                showChoices()
+            }
+            row.append(button)
+        }
+        old.delete(id)
+        avatar(button.children[0],u.portrait)
+        button.children[1].textContent=u.name
+        const busy=!!table.claims[id]
+        button.disabled=busy || choosing!=null
+        button.lastElementChild.textContent=busy?"Taken":"Single"
+    }
+    for(const button of old.values()) button.remove()
+}
+function receiveTable(next){
+    table=next
+    const actor=next.units.find(u=>u.playable && next.claims?.[u.id]===receipt)
+    if(actor){
+        choosing=null
+        update(next,actor)
+        return
+    }
+    if(playerUnit){
+        $("sheet").close()
+        playerUnit=me=board=pending=null
+        input.value=""
+        $("profile").disabled=true
+        status(false)
+    }
+    if(!next.claims){
+        $("explain").textContent="Waiting for the DM to update the host."
+        return
+    }
+    if(next.claims[choosing]) choosing=null
+    showChoices()
+}
+function waiting(){
+    status(false)
+    if(!playerUnit){
+        choosing=null
+        $("tokens").hidden=true
+        $("explain").textContent="Waiting for the DM to open the table."
+    }
+}
+setInterval(()=>{if(playerUnit) seatMessage("keep")},4000)
+document.addEventListener("visibilitychange",()=>{if(playerUnit) seatMessage("keep")})
+window.addEventListener("pagehide",()=>seatMessage("release"))
+function connect() {
+    const url = local ? "ws://127.0.0.1:18437/play" : "wss://vtt-relay.slopverse.workers.dev/ws/"+room+"?role=player"
+    socket = new WebSocket(url)
+    let first = !local
+    const chunks = new Map()
+    socket.onmessage = ({data}) => {
+        if(data==="pong") return
+        const msg = JSON.parse(data)
+        if(msg.type==="tex") {
+            const url=(chunks.get(msg.key)??"")+msg.url
+            if(msg.more){
+                chunks.set(msg.key,url)
+                return
+            }
+            chunks.delete(msg.key)
+            if(!url.startsWith("data:image/png;base64,")) return
+            const img = new Image()
+            img.onload = ()=>{
+                if(board?.scenery?.some(([key])=>key===msg.key)) treeLayer=null
+                redraw()
+            }
+            img.src = url
+            images.set(msg.key,img)
+        } else if(msg.type==="board") {
+            if(first) {first=false; return}
+            lastSeen = Date.now()
+            receiveTable(msg)
+        } else if(msg.type==="offline") {
+            first=false
+            waiting()
+        }
+    }
+    socket.onclose = () => {
+        waiting()
+        clearTimeout(reconnect)
+        reconnect=setTimeout(connect,2500)
+    }
+}
+function send(kind, args={}) {
+    if (!live || pending || socket.readyState!==1) return
+    const nonce = hexBytes(crypto.getRandomValues(new Uint8Array(16)))
+    const chat=kind==="chat" || kind==="ooc"
+    const text = JSON.stringify({kind,...args,actor:chat?playerUnit.id:me.id,ticket,client,nonce,session:board.session,revision:board.revision})
+    if(new TextEncoder().encode(text).length > 2000) return notice("Message too long for this table.")
+    pending = {nonce,chat,at:Date.now(),kind:args.key==="dash"?"dash":kind}
+    socket.send(text)
+    if(!pending.chat) closeMenu()
+    status(true)
+}
+setInterval(()=>{
+    if(lastSeen && Date.now()-lastSeen>7000 && (live || !$("tokens").hidden)) waiting()
+    if(pending && Date.now()-pending.at>9500){
+        pending=null
+        status(live)
+        notice("No confirmation. Check the table before retrying.")
+    }
+},1000)
+function chatHistory() {
+    if(chatCount===board.count) return
+    const incoming=chatCount>=0 && board.count>chatCount && board.chat.length>0
+    chatCount=board.count
+    const log=$("messages")
+    if(incoming) toggleChat(true,true)
+    log.replaceChildren()
+    for(const [author,key,text] of board.chat) {
+        const message=node("p")
+        const plain=text.replace(/\*\*([0-9]+)\*\*(?= damage! It was a CRITICAL HIT!(?: \([A-Za-z /]+\))?$)/,"$1")
+        plain.split(/([+-]?[0-9]+(?:[.,][0-9]+)*)/).forEach((part,i)=>{
+            if(part) message.append(i%2 ? node("strong",part) : part)
+        })
+        if(!author){
+            message.className="narration"
+            log.append(message)
+        }else{
+            const line=node("div",null,"line"), body=node("div")
+            const isPlayer=key==null
+            line.classList.toggle("ooc",isPlayer)
+            body.append(node("small",isPlayer?author+" · OOC":author),message)
+            line.append(isPlayer?node("span",initials(author),"initials"):avatar(node("img"),key),body)
+            log.append(line)
+        }
+    }
+    log.scrollTop=log.scrollHeight
+}
+const overlayDuration=500, overlayOvershoot=1.2
+let aimStarted=0
+function easeOutBack(progress,overshoot){
+    if(progress<=0) return 0
+    if(progress>=1) return 1
+    const t=progress-1
+    return 1+(1+overshoot)*t**3+overshoot*t**2
+}
+const grappleAnimations=new Map()
+function syncGrapples(next,previous,fresh){
+    if(fresh) grappleAnimations.clear()
+    const now=performance.now()
+    const events=next.grapples??[]
+    for(const [id,g] of grappleAnimations){
+        if(!events.some(event=>event.id===id)){
+            if(g.kind!=="release") grappleAnimations.delete(id)
+        }else if(previous?.reaction!=null && next.reaction==null) g.at+=now-reactionStart
+    }
+    for(const event of events){
+        if(grappleAnimations.get(event.id)?.started===event.started) continue
+        const at=(next.reaction!=null?reactionStart:now)-event.elapsed*1000
+        grappleAnimations.set(event.id,{...event,at})
+    }
+}
+function grappleOffset(u,time){
+    const g=grappleAnimations.get(u.id)
+    if(!g) return [0,0]
+    let p=clamp((time-g.at)/(1000*g.duration),0,1)
+    if(p>=1){
+        if(g.kind==="release" && !g.goal[0] && !g.goal[1]) grappleAnimations.delete(u.id)
+        return g.goal
+    }
+    redraw()
+    if(g.kind==="tug") return g.origin.map(d=>d*(1-p)**2)
+    if(g.kind==="resist") return g.origin.map((d,i)=>g.goal[i]+d*Math.sin(Math.PI*p)**2)
+    if(g.kind==="drag") p=p*p*(3-2*p)
+    const reach=g.kind==="pull"?1-(1-p)**3:easeOutBack(p,g.overshoot)
+    return g.origin.map((v,i)=>v+(g.goal[i]-v)*reach)
+}
+const burstStarts=new Map()
+const burstGrow=400, burstOvershoot=1.7, burstShake=2, burstHz=13, burstFade=200, burstScale=4
+function syncBursts(next,previous,fresh){
+    if(fresh) burstStarts.clear()
+    const now=performance.now()
+    if(!fresh && previous.reaction!=null && next.reaction==null){
+        for(const [id,start] of burstStarts) burstStarts.set(id,start+now-reactionStart)
+    }
+    for(const u of next.units){
+        if(!u.burstRadius && !u.exploded) continue
+        const old=previous?.units.find(v=>v.id===u.id)
+        if(fresh){
+            if(u.burstRadius) burstStarts.set(u.id,now-burstGrow)
+        }else if(u.exploded!==old?.exploded || u.burstRadius!==old?.burstRadius){
+            burstStarts.set(u.id,next.reaction!=null?reactionStart:now)
+        }
+    }
+}
+function drawBurstRange(u,p,time){
+    const elapsed=Math.max(0,time-burstStarts.get(u.id))
+    const radius=u.burstRadius*easeOutBack(elapsed/burstGrow,burstOvershoot)
+    ctx.save()
+    ctx.clip(world)
+    circle(p,radius)
+    ctx.fillStyle="#e8303041"
+    ctx.fill()
+    ctx.strokeStyle="#ff4343dc"
+    ctx.lineWidth=2
+    ctx.stroke()
+    ctx.restore()
+    redraw()
+    return burstShake*Math.sin(2*Math.PI*burstHz*elapsed/1000)
+}
+const formAnimations=new Map()
+const soldierPopTime=360
+const formTime=700, formShrink=200, formHidden=40, formOvershoot=2.2, spinTime=.4, spinWindupAngle=45
+function formPose(u,time){
+    const end=(u.diameter??40)/2
+    const form=formAnimations.get(u.id)
+    if(!form) return [u.portrait,end]
+    const elapsed=Math.max(0,(form.paused??time)-form.start)
+    const duration=form.duration??formTime
+    if(elapsed>=duration){formAnimations.delete(u.id);return [u.portrait,end]}
+    if(form.paused==null) redraw()
+    if(form.swap){
+        if(elapsed<formShrink) return [form.portrait,form.radius*(1-(elapsed/formShrink)**2)]
+        const pop=formShrink+formHidden
+        return [u.portrait,end*easeOutBack((elapsed-pop)/(formTime-pop),formOvershoot)]
+    }
+    return [u.portrait,form.radius+(end-form.radius)*easeOutBack(elapsed/duration,formOvershoot)]
+}
+const proneAnimations=new Map()
+const proneHeight=0.5, proneDuration=400, proneOvershoot=2
+function proneScale(u,time){
+    const a=proneAnimations.get(u.id)
+    const end=u.prone?proneHeight:1
+    if(!a) return end
+    const progress=(time-a.start)/proneDuration
+    if(progress>=1){
+        proneAnimations.delete(u.id)
+        return end
+    }
+    redraw()
+    const eased=easeOutBack(progress,proneOvershoot)
+    return a.from+(end-a.from)*eased
+}
+const panel=$("sheet"), sheetPane=$("sheetPane")
+const chatPanel=$("chat"), chatHome=chatPanel.parentElement
+let sheetTab, sheetContent
+function renderSheet(tab){
+    const pages=me.sheet
+    if(!Object.hasOwn(pages,tab)) tab="Sheet"
+    const names=Object.keys(pages)
+    const content=JSON.stringify([names,pages[tab]])
+    if(tab===sheetTab && content===sheetContent) return
+    const body=$("pages")
+    const y=tab===sheetTab ? body.scrollTop : 0
+    sheetTab=tab
+    sheetContent=content
+    $("tabs").replaceChildren(...names.map(name=>{
+        const button=node("button",name)
+        button.setAttribute("aria-pressed",String(name===tab))
+        button.onclick=()=>renderSheet(name)
+        return button
+    }))
+    body.replaceChildren()
+    for(const [title,columns,cells] of pages[tab]){
+        if(title) body.append(node("h2",title))
+        const grid=node("div",null,"sheetGrid")
+        grid.style.setProperty("--cols",columns)
+        if(title==="Skills") grid.classList.add("skills")
+        if(columns===1 && tab!=="Sheet") grid.classList.add("entries")
+        for(const [name,value,detail] of cells){
+            const cell=node("div",null,"sheetCell")
+            cell.append(node("span",name))
+            if(detail) cell.append(node("small",detail))
+            if(value){
+                const line=node("div")
+                for(const [i,part] of value.split(/\{\/?i\}/).entries()){
+                    line.append(node(i%2?"i":"span",part))
+                }
+                cell.append(line)
+            }
+            grid.append(cell)
+        }
+        body.append(grid)
+    }
+    body.scrollTop=y
+}
+$("profile").onclick=()=>{
+    if(!me?.sheet || panel.open) return
+    closeMenu()
+    sheetTab=null
+    renderSheet("Sheet")
+    panel.append(chatPanel)
+    panel.showModal()
+    sheetPane.animate([{transform:"translateX(100%)"},{transform:"translateX(0)"}],{duration:450,easing:"cubic-bezier(.22,1.35,.42,1)"})
+}
+function dismissSheet(){
+    if(!panel.open || sheetPane.getAnimations().some(a=>a.id==="closing")) return
+    const motion=sheetPane.animate([{transform:getComputedStyle(sheetPane).transform},{transform:"translateX(100%)"}],{id:"closing",duration:450,easing:"cubic-bezier(.58,0,.78,-.35)"})
+    motion.onfinish=()=>panel.close()
+}
+$("dismiss").onclick=dismissSheet
+panel.oncancel=e=>{e.preventDefault();dismissSheet()}
+panel.onclick=e=>{if(e.target===panel) dismissSheet()}
+panel.onclose=()=>{if(!panel.open) chatHome.append(chatPanel)}
+const healthDuration=1000, healthOvershoot=1.7
+let health, spellHealth
+function updateBar(state,id,value,max,fresh,label,fill){
+    const reset=fresh || !state || state.id!==id
+    if(!reset && state.target===value && state.max===max) return state
+    if(state) cancelAnimationFrame(state.frame)
+    const from=reset?value:state.value
+    const start=performance.now()
+    state={id,target:value,max}
+    function paint(now){
+        const progress=(now-start)/healthDuration
+        state.value=clamp(from+(value-from)*easeOutBack(progress,healthOvershoot),0,max)
+        const shown=Math.round(state.value), ratio=shown/max
+        if(selectedId===id && !menu) redraw()
+        label.textContent=shown+" / "+max
+        fill.style.width=100*state.value/max+"%"
+        if(fill.id==="fill") fill.style.background=ratio>=1?"#3ea852":ratio<.15?"#d03a3a":ratio<.5?"#d6b824":"#e08226"
+        if(from!==value && progress<1) state.frame=requestAnimationFrame(paint)
+    }
+    paint(start)
+    return state
+}
+function updateHealth(unit,fresh){
+    const {id,hp,max,spellPoints}=unit
+    $("health").hidden=false
+    health=updateBar(health,id,hp,max,fresh,$("hp"),$("fill"))
+    $("profile").classList.toggle("hasPoints",!!spellPoints)
+    $("spellPoints").hidden=!spellPoints
+    if(spellPoints){
+        spellHealth=updateBar(spellHealth,id,spellPoints.value,spellPoints.max,fresh,$("spellValue"),$("spellFill"))
+    }else if(spellHealth){
+        cancelAnimationFrame(spellHealth.frame)
+        spellHealth=null
+    }
+}
+function update(next,actor) {
+    const fresh = !board || next.session!==board.session
+    const previous = board
+    if(fresh || next.cols!==previous.cols || next.rows!==previous.rows ||
+       JSON.stringify(next.scenery)!==JSON.stringify(previous.scenery)) treeLayer=null
+    board=next
+    playerUnit=actor
+    me=controlledUnit(board.reaction)??controlledUnit(fresh?null:selectedId)??playerUnit
+    $("join").hidden=true
+    if(fresh){
+        actionFloaters.length=0
+        resultFloater=activeVfx=null
+    }
+    if(next.vfx && (fresh || next.vfx.started!==previous.vfx?.started)){
+        activeVfx={fps:14,size:80,columns:next.vfx.frames??1,rows:1,start:0,frames:1,...next.vfx,at:performance.now()}
+    }
+    if(next.result && (fresh || next.result.started!==previous.result?.started)){
+        resultFloater={...next.result,at:performance.now()}
+    }
+    const announcements=state=>state.indicators??(state.indicator?[state.indicator]:[])
+    for(const event of announcements(next)){
+        if(fresh || !announcements(previous).some(old=>old.id===event.id && old.started===event.started && old.label===event.label)){
+            announceAction(event)
+        }
+    }
+    if(fresh || next.cols!==previous.cols || next.rows!==previous.rows) {
+        resumeMove=false
+        selectToken(null)
+        if(fresh){
+            chatCount=-1
+            toggleChat(false)
+        }
+        animation=next.attack ? {...next.attack,at:performance.now()} : null
+        proneAnimations.clear()
+        formAnimations.clear()
+        buildMap()
+        fit()
+        closeMenu()
+    } else if(previous.revision!==board.revision) {
+        closeMenu()
+        for(const u of board.units){
+            const old=previous.units.find(v=>v.id===u.id)
+            if(!old && u.summoner!=null && u.portrait==="tokens/lyn (soldier).png"){
+                formAnimations.set(u.id,{start:performance.now(),radius:0,duration:soldierPopTime})
+            }else if(old && (old.diameter!==u.diameter || old.portrait!==u.portrait)){
+                const start=performance.now()
+                const [portrait,radius]=formPose(old,start)
+                formAnimations.set(u.id,{start,portrait,radius,swap:old.diameter===u.diameter})
+            }
+            if(old && old.prone!==u.prone){
+                const start=performance.now()
+                proneAnimations.set(u.id,{start,from:proneScale(old,start)})
+            }
+        }
+        const moved=board.units.find(u=>!next.grapples?.some(g=>g.id===u.id && g.kind==="tug") && previous.units.some(v=>v.id===u.id && (v.x!==u.x || v.y!==u.y)))
+        const swaps=(next.swaps??[]).filter(s=>!previous.swaps?.some(old=>old.id===s.id && old.started===s.started))
+        const swapTime=performance.now()
+        for(const event of swaps){
+            const old=previous.units.find(u=>u.id===event.id)
+            const current=board.units.find(u=>u.id===event.id)
+            if(!old || !current || (old.x===current.x && old.y===current.y)) continue
+            const [portrait,radius]=formPose(old,swapTime)
+            formAnimations.set(event.id,{start:swapTime-event.elapsed*1000,portrait,radius,swap:true,source:event.source})
+            if(animation?.id===event.id && animation.from) animation=null
+        }
+        if(moved && !swaps.some(s=>s.id===moved.id) && !next.grapples?.some(g=>g.id===moved.id && g.kind==="drag")){
+            animation={id:moved.id,from:pos(previous.units.find(v=>v.id===moved.id)),at:performance.now()}
+        }
+        if(next.bump && !previous.bump) animation={...next.bump,at:performance.now()}
+        if(next.attack && (!previous.attack || next.attack.started!==previous.attack.started)){
+            animation={...next.attack,at:performance.now()-(next.attack.beam && next.attack.travel===0 ? 1000*(next.attack.windup+next.attack.charge) : 0)}
+        }
+        if(previous.attack && !next.attack) animation=null
+    }
+    if(selectedId!=null && !board.units.some(u=>u.id===selectedId && u.hp>0)) selectToken(null)
+    let reopen=false
+    const reply=board.replies.find(([id])=>id===pending?.nonce)
+    if(reply){
+        if(!reply[1]) notice("Action declined. Check your turn and range.")
+        else if(pending.chat) input.value=""
+        else if(pending.kind==="prone" && !board.busy) reopen=true
+        else if(pending.kind==="move" || pending.kind==="dash") resumeMove=true
+        pending=null
+    }
+    if(!board.busy && resumeMove) {
+        resumeMove=false
+        if(me.moves.length) aim("move")
+    }
+    status(true)
+    if(board.reaction!=null && (fresh || previous.reaction!==board.reaction ||
+        (previous.attack?.pausedAt!=null && next.attack?.pausedAt==null))) reactionStart=performance.now()
+    if(previous?.reaction!=null && board.reaction==null && animation && next.attack?.started===previous.attack?.started){
+        if(previous.attack?.pausedAt!=null) animation.at=performance.now()-previous.attack.pausedAt*1000
+        else animation.at+=performance.now()-reactionStart
+    }
+    for(const form of formAnimations.values()){
+        if(board.reaction!=null) form.paused??=performance.now()
+        else if(form.paused!=null){
+            form.start+=performance.now()-form.paused
+            form.paused=null
+        }
+    }
+    syncBursts(next,previous,fresh)
+    syncGrapples(next,previous,fresh)
+    updateHits(next,previous,fresh)
+    if(board.reaction===me.id){
+        if(board.redirect){
+            if(target!=="deflect_projectile" && !pending) aim("deflect_projectile")
+        }else if(menu!=="reaction" && aimOption()?.menu!=="reaction" && !pending) wheel("reaction")
+    }else if(reopen) wheel("main")
+    showActor(fresh)
+    showSpeaker()
+    $("round").textContent="Round "+board.round
+    const order=$("initiative")
+    order.replaceChildren()
+    for(const u of board.units.filter(u=>u.hp>0 && !u.echo && u.summoner==null).sort((a,b)=>b.initiative-a.initiative)){
+        const slot=node("div",null,u.id===board.turn?"turn":"")
+        slot.setAttribute("aria-label",u.name)
+        slot.append(avatar(node("img"),u.portrait),node("b",u.initiative))
+        order.append(slot)
+    }
+
+    chatHistory()
+    redraw()
+}
+function showSpeaker(){
+    const portrait=$("sender")
+    const badge=$("speaker").querySelector(".initials")
+    avatar(portrait,playerUnit.portrait)
+    portrait.hidden=ooc || portrait.hidden
+    badge.hidden=!ooc
+    badge.textContent=initials(playerName)
+    avatar($("asCharacter").firstElementChild,playerUnit.portrait)
+    $("asCharacter").lastElementChild.textContent=playerUnit.name
+    $("asPlayer").firstElementChild.textContent=badge.textContent
+    $("asPlayer").lastElementChild.textContent=playerName+" · OOC"
+    $("asCharacter").setAttribute("aria-pressed",String(!ooc))
+    $("asPlayer").setAttribute("aria-pressed",String(ooc))
+    const speaker=ooc?playerName+" · OOC":playerUnit.name
+    input.placeholder="Message as "+speaker
+    $("speaker").setAttribute("aria-label","Chat as "+speaker)
+    form.classList.toggle("ooc",ooc)
+}
+function speakerMenu(open){
+    $("speakers").hidden=!open
+    $("speaker").setAttribute("aria-expanded",String(open))
+}
+function chooseSpeaker(asPlayer){
+    ooc=asPlayer
+    speakerMenu(false)
+    showSpeaker()
+    input.focus()
+}
+$("speaker").onclick=()=>{
+    clearTimeout(chatTimer)
+    speakerMenu($("speakers").hidden)
+}
+$("asPlayer").onclick=()=>chooseSpeaker(true)
+$("asCharacter").onclick=()=>chooseSpeaker(false)
+document.addEventListener("pointerdown",e=>{
+    if(!e.target.closest("#speaker,#speakers")) speakerMenu(false)
+})
+const chatTimeout=10000
+let chatTimer
+function toggleChat(open,automatic=false) {
+    clearTimeout(chatTimer)
+    if(!open) speakerMenu(false)
+    if(open && automatic) chatTimer=setTimeout(()=>toggleChat(false),chatTimeout)
+    $("chat").classList.toggle("closed",!open)
+    $("toggle").setAttribute("aria-expanded",String(open))
+    $("toggle").lastElementChild.textContent=open?"−":"+"
+    if(open) $("messages").scrollTop=$("messages").scrollHeight
+}
+$("toggle").onclick=()=>toggleChat($("chat").classList.contains("closed"))
+form.onsubmit=e=>{
+    e.preventDefault()
+    if(input.value.trim()) send(ooc?"ooc":"chat",{text:input.value.trim()})
+}
+function hex(x,y,scale=1){
+    const [cx,cy]=center(x,y), path=new Path2D()
+    for(let k=0;k<6;k++) path.lineTo(cx+scale*R*Math.cos(k*Math.PI/3),cy+scale*R*Math.sin(k*Math.PI/3))
+    path.closePath()
+    return path
+}
+function gridLineColor(){
+    return board.palette ? "rgb("+board.palette.line.join(",")+")" : "#78788e"
+}
+let baseTiles=[]
+function buildMap(){
+    mapWidth=2*R+(board.cols-1)*step
+    mapHeight=40*board.rows+20
+    world=new Path2D()
+    baseTiles=[]
+    for(let x=0;x<board.cols;x++) for(let y=0;y<board.rows;y++){
+        world.addPath(hex(x,y))
+        if(board.palette?.image) baseTiles.push([x,y])
+    }
+}
+function resize(){
+    const old=[width/2,height/2]
+    width=canvas.clientWidth
+    height=canvas.clientHeight
+    dpr=Math.min(3,devicePixelRatio)
+    canvas.width=width*dpr
+    canvas.height=height*dpr
+    floaters.canvas.width=canvas.width
+    floaters.canvas.height=canvas.height
+    if(world){
+        view.x+=width/2-old[0]
+        view.y+=height/2-old[1]
+        redraw()
+    }
+}
+function fit(){
+    if(!world) return
+    view.z=Math.min((width-38)/mapWidth,(height-90)/mapHeight,2)
+    view.x=(width-mapWidth*view.z)/2
+    view.y=(height-mapHeight*view.z)/2
+    redraw()
+}
+function zoom(old,now,z){
+    const [x,y]=point(old)
+    view.z=clamp(z,Math.min(.35,width/mapWidth),4)
+    view.x=clamp(now[0]-x*view.z,width/2-mapWidth*view.z,width/2)
+    view.y=clamp(now[1]-y*view.z,height/2-mapHeight*view.z,height/2)
+    redraw()
+}
+function scaleBy(k){
+    if(!me) return
+    const p=screen(pos(me))
+    zoom(p,p,view.z*k)
+}
+$("in").onclick=()=>scaleBy(1.2)
+$("out").onclick=()=>scaleBy(1/1.2)
+$("fit").onclick=fit
+function circle(p,r){
+    ctx.beginPath()
+    ctx.arc(...p,r,0,Math.PI*2)
+}
+const treeResolution=2, treeFadeTime=300, treeFadeOvershoot=1.2, treeCoverAlpha=.25
+let treeLayer=null, treeFades=[]
+function buildTreeLayer(){
+    if(!board.scenery.every(([key])=>images.get(key)?.naturalWidth)) return null
+    const layer=document.createElement("canvas")
+    layer.width=Math.ceil(mapWidth)*treeResolution
+    layer.height=Math.ceil(mapHeight)*treeResolution
+    layer.getContext("2d").scale(treeResolution,treeResolution)
+    const trunks=new Set((board.treeCenters??[]).map(cell=>cell.join(",")))
+    treeFades=board.scenery.map(([key,col,row,angle,diameter])=>{
+        const [x,y]=center(col,row)
+        const pad=Math.ceil(diameter/Math.SQRT2)+1
+        const marker=trunks.has(col+","+row)?hex(col,row):null
+        return {x,y,pad,diameter,angle,marker,sprite:images.get(key),alpha:null,origin:1,target:1,start:0}
+    })
+    return layer
+}
+function treeOpacity(tree,time){
+    const amount=easeOutBack((time-tree.start)/treeFadeTime,treeFadeOvershoot)
+    return Math.min(1,tree.origin+(tree.target-tree.origin)*amount)
+}
+function updateTrees(tokens,time){
+    const dirty=[]
+    for(const tree of treeFades){
+        const covered=tokens.some(([x,y,r])=>r>0 && Math.hypot(tree.x-x,tree.y-y)<tree.diameter/2+r-.01)
+        const target=covered?treeCoverAlpha:1
+        if(target!==tree.target){
+            tree.origin=treeOpacity(tree,time)
+            tree.target=target
+            tree.start=time
+        }
+        const alpha=treeOpacity(tree,time)
+        if(alpha!==tree.alpha){
+            tree.alpha=alpha
+            dirty.push(tree)
+        }
+        if(time-tree.start<treeFadeTime && tree.origin!==tree.target) redraw()
+    }
+    if(!dirty.length) return
+    const trees=treeLayer.getContext("2d")
+    trees.save()
+    trees.beginPath()
+    for(const {x,y,pad} of dirty) trees.rect(Math.floor(x)-pad,y-pad,2*pad+1,2*pad)
+    trees.clip()
+    trees.clearRect(0,0,Math.ceil(mapWidth),Math.ceil(mapHeight))
+    for(const {x,y,pad,alpha,angle,sprite,diameter,marker} of treeFades){
+        if(!dirty.some(t=>Math.abs(t.x-x)<=pad+t.pad && Math.abs(t.y-y)<=pad+t.pad)) continue
+        trees.save()
+        if(alpha<1 && marker){
+            trees.fillStyle="#000"
+            trees.fill(marker)
+            trees.strokeStyle=gridLineColor()
+            trees.stroke(marker)
+        }
+        trees.globalAlpha=alpha
+        trees.translate(x,y)
+        trees.rotate(angle*Math.PI/180)
+        trees.drawImage(sprite,-diameter/2,-diameter/2,diameter,diameter)
+        trees.restore()
+    }
+    trees.restore()
+}
+const labelOpenTime=380, labelOvershoot=2.2
+const hitVisuals=new Map()
+const flashTime=1000, closeTime=220, closeAnticipation=1.2
+const hitShakeTime=350, hitShakeAmplitude=6, hitShakeCycles=5
+function updateHits(next,previous,fresh){
+    const now=performance.now()
+    if(fresh) hitVisuals.clear()
+    else if(previous.reaction!=null && next.reaction==null){
+        for(const hit of hitVisuals.values()){
+            hit.at+=now-reactionStart
+            hit.opened+=now-reactionStart
+        }
+    }
+    for(const event of next.hits??[]){
+        if(!fresh && previous.hits?.some(h=>h.id===event.id && h.started===event.started)) continue
+        const at=next.reaction!=null?reactionStart:now
+        const opened=hitVisuals.get(event.id)?.opened??at
+        hitVisuals.set(event.id,{...event,at,opened})
+    }
+}
+function drawTokenInfo(u,p,radius,time,hit,selected){
+    const opened=hit ? (selected?Math.min(labelStarted,hit.opened):hit.opened) : labelStarted
+    const progress=(time-opened)/labelOpenTime
+    const elapsed=hit?Math.max(0,time-hit.at):0
+    if(progress<1) redraw()
+    const zoom=Math.max(1,view.z)
+    const closing=hit && !selected ? easeOutBack((flashTime+closeTime-elapsed)/closeTime,closeAnticipation) : 1
+    const scale=zoom*easeOutBack(progress,labelOvershoot)*closing
+    if(scale<.02) return
+    const [x,y]=screen(p)
+    radius*=view.z
+    if(x< -radius || x>width+radius || y< -radius || y>height+radius) return
+    const barHeight=u.spellPoints?9:18
+    const border=u.spellPoints?1:2, inner=72-2*border
+    const extra=u.spellPoints?barHeight+2:0
+    const below=u.y===0 || y-radius<(barHeight+4+extra)*zoom
+    const offset=4+barHeight/2
+    const barY=below ? y+radius+offset*scale : y-radius-(offset+extra)*scale
+    const nameY=below ? barY+(barHeight/2+9.5+extra)*scale :
+        u.y===board.rows-1 || y+radius+19*zoom>height ? barY-(barHeight/2+9.5)*scale : y+radius+9.5*scale
+    const barX=clamp(x,36*scale,width-36*scale)
+    const left=hit?Math.max(0,1-elapsed/flashTime)**3:0
+    const hp=hit ? u.hp+(hit.hp-u.hp)*left : u.id===me.id && health ? health.value : u.hp
+    const temp=(u.temp??0)*(1-left)+(hit?.temp??0)*left
+    const ratio=clamp(hp/Math.max(1,u.max),0,1)
+    const color=ratio>=.9999?"#2ecc71":ratio>.5?"#f1c40f":ratio>.15?"#e67e22":"#e74c3c"
+    ctx.save()
+    const bars=[[barY,Math.round(hp)+"/"+u.max+(Math.round(temp)?" ("+Math.round(temp)+")":""),color,ratio,Math.min(1,temp/u.max)]]
+    if(u.spellPoints){
+        const sp=u.id===me.id && spellHealth ? spellHealth.value : u.spellPoints.value
+        bars.push([barY+extra*scale,Math.round(sp)+"/"+u.spellPoints.max,"#3489f5",sp/u.spellPoints.max,0])
+    }
+    ctx.setTransform(dpr*scale,0,0,dpr*scale,barX*dpr,barY*dpr)
+    for(const [center,,tint,fraction,overlay] of bars){
+        for(const [fill,inset,w] of [["#0c0e14eb",0,72],["#282c36eb",border,inner],[tint,border,inner*fraction],["#ecf0f6",border,inner*overlay]]){
+            if(w<1) continue
+            ctx.beginPath()
+            ctx.roundRect(-36+inset,(center-barY)/scale-barHeight/2+inset,w,barHeight-2*inset,barHeight/2-inset)
+            ctx.fillStyle=fill
+            ctx.fill()
+        }
+    }
+    if(scale>.25){
+        ctx.textAlign="center"
+        ctx.textBaseline="middle"
+        ctx.strokeStyle="#000"
+        ctx.fillStyle="#fff"
+        ctx.lineWidth=2
+        ctx.lineJoin="round"
+        const captions=bars.map(([center,text])=>[text,u.spellPoints?9:13,barX,center,60])
+        captions.push([u.name,15,x,nameY,144])
+        for(const [caption,size,cx,cy,limit] of captions){
+            ctx.font=size+"px system-ui"
+            const half=Math.min(limit,ctx.measureText(caption).width)*scale/2
+            const lx=(clamp(cx,half,width-half)-barX)/scale, ly=(cy-barY)/scale
+            ctx.strokeText(caption,lx,ly,limit)
+            ctx.fillText(caption,lx,ly,limit)
+        }
+    }
+    ctx.restore()
+}
+let activeVfx=null
+function drawVfx(time){
+    const v=activeVfx
+    const frame=Math.floor(Math.max(0,time-v.at)*v.fps/1000)
+    if(frame>=v.frames){
+        activeVfx=null
+        return
+    }
+    drawVfxFrame(v,frame,v.point)
+}
+const greenSheets=new WeakMap()
+function greenSheet(image,tint){
+    if(greenSheets.has(image)) return greenSheets.get(image)
+    const sheet=document.createElement("canvas")
+    sheet.width=image.naturalWidth
+    sheet.height=image.naturalHeight
+    const c=sheet.getContext("2d")
+    c.drawImage(image,0,0)
+    const pixels=c.getImageData(0,0,sheet.width,sheet.height)
+    const data=pixels.data
+    for(let i=0;i<data.length;i+=4){
+        data[i+1]=data[i]
+        data[i]=tint*data[i]+(1-tint)*data[i+2]
+    }
+    c.putImageData(pixels,0,0)
+    greenSheets.set(image,sheet)
+    return sheet
+}
+function drawVfxFrame(v,frame,[x,y]){
+    redraw()
+    const image=images.get(v.image)
+    if(!image?.naturalWidth) return
+    const w=image.naturalWidth/v.columns, h=image.naturalHeight/v.rows
+    const index=frame+(v.start??0)
+    const source=v.green_tint==null?image:greenSheet(image,v.green_tint)
+    ctx.drawImage(source,index%v.columns*w,Math.floor(index/v.columns)*h,w,h,
+        x-v.size/2,y-v.size/2,v.size,v.size)
+}
+
+let resultFloater=null
+function drawResultFloater(ctx,time){
+    const f=resultFloater
+    const elapsed=Math.max(0,(time-f.at)/1000)
+    if(elapsed>=f.duration){
+        resultFloater=null
+        return
+    }
+    redraw()
+    const progress=elapsed/f.duration
+    const zoom=clamp(view.z,1,2)
+    const scale=zoom*easeOutBack(elapsed/f.pop,f.overshoot)
+    const [x,y]=screen(f.point)
+    if(scale<.02 || x<0 || x>width || y<0 || y>height) return
+    const rise=f.rise*(1-(1-progress)**2)*zoom
+    const cy=Math.max((f.modifier?34:16)*scale,y-rise)
+    ctx.save()
+    ctx.setTransform(dpr*scale,0,0,dpr*scale,x*dpr,cy*dpr)
+    ctx.globalAlpha=Math.min(1,2-2*progress)
+    ctx.textAlign="center"
+    ctx.textBaseline="middle"
+    ctx.lineWidth=4
+    ctx.lineJoin="round"
+    ctx.strokeStyle="#000"
+    function write(text,size,color,dx,dy){
+        ctx.font=size+"px system-ui"
+        const half=ctx.measureText(text).width/2
+        const left=clamp(dx,half-x/scale,(width-x)/scale-half)
+        ctx.fillStyle=color
+        ctx.strokeText(text,left,dy)
+        ctx.fillText(text,left,dy)
+        return half
+    }
+    const half=write(f.label,28,f.color,0,0)
+    if(f.modifier) write(f.modifier,15,"#fff",0,-23)
+    if(f.crit){
+        ctx.font="22px system-ui"
+        const badge=ctx.measureText("CRIT").width/2
+        const offset=half+6+badge
+        write("CRIT",22,"#fff",x+(offset+badge)*scale>width?-offset:offset,0)
+    }
+    ctx.restore()
+}
+const actionFloaters=[]
+const announcementStyles={attack:["ATTACK","#ff6b6b"],action:["ACTION","#ffd166"],bonus:["BONUS ACTION","#5dade2"],free:["FREE ACTION","#6fdc8c"]}
+const announcementTiming={duration:1.5,pop:.3,overshoot:2.5,fade:.5,rise:16}
+const announcementStack=46
+function announceAction(event){
+    const index=actionFloaters.findIndex(f=>f.id===event.id && f.label===event.label && f.tag===event.tag)
+    if(index>=0) actionFloaters.splice(index,1)
+    actionFloaters.unshift({...event,at:performance.now()})
+    redraw()
+}
+function drawActionFloater(ctx,time,bounds,f,level){
+    const elapsed=Math.max(0,(time-f.at)/1000)
+    redraw()
+    const [px,py,radius]=bounds
+    const [x,y]=screen([px,py])
+    const zoom=clamp(view.z,1,2)
+    const scale=zoom*easeOutBack(elapsed/f.pop,f.overshoot)
+    if(scale<.02 || x<0 || x>width || y<0 || y>height) return
+    const rise=f.rise*(1-(1-elapsed/f.duration)**2)
+    const gap=(selectedId===f.id && !menu) || hitVisuals.has(f.id) ? 46 : 24
+    const wheelSpace=menu && f.id===me.id ? wheelRadius()+24*zoom : 0
+    const offset=Math.max(radius*view.z+gap*zoom,wheelSpace)+level*announcementStack*zoom
+    const below=y<offset+(f.rise+22)*zoom && y<height/2
+    const cy=below ? y+offset+(18+rise)*zoom : y-offset-rise*zoom
+    ctx.save()
+    ctx.font="22px system-ui"
+    const half=Math.min(width/2,ctx.measureText(f.label).width*scale/2+5)
+    const cx=clamp(x,half,width-half)
+    ctx.setTransform(dpr*scale,0,0,dpr*scale,cx*dpr,clamp(cy,22*zoom,height-22*zoom)*dpr)
+    ctx.globalAlpha=Math.min(1,(f.duration-elapsed)/f.fade)
+    ctx.textAlign="center"
+    ctx.textBaseline="middle"
+    ctx.lineWidth=4
+    ctx.lineJoin="round"
+    ctx.strokeStyle="#000"
+    ctx.fillStyle=f.color
+    for(const [text,size,dy] of [[f.tag,12,-12],[f.label,22,7]]){
+        ctx.font=size+"px system-ui"
+        ctx.strokeText(text,0,dy)
+        ctx.fillText(text,0,dy)
+    }
+    ctx.restore()
+}
+let resumeMove=false, frame=0, floatersDirty=false
+function redraw(){
+    if(!frame) frame=requestAnimationFrame(draw)
+}
+const whipAmplitude=8, whipWaves=3, whipSegments=40
+function drawWhips(elapsed,tokenBounds){
+    const attack=board.attack
+    const casting=attack?.key==="thorn_whip" && (!attack.resolved || attack.missed || board.reaction!=null)
+    if(!casting && !board.units.some(u=>u.restrainedBy!=null)) return
+    ctx.save()
+    ctx.strokeStyle="#0e2520"
+    ctx.lineWidth=4
+    ctx.beginPath()
+    for(const target of board.units){
+        if(target.restrainedBy==null || !target.hp) continue
+        const caster=board.units.find(u=>u.id===target.restrainedBy)
+        if(!caster?.hp) continue
+        const start=tokenBounds[board.units.indexOf(caster)].slice(0,2)
+        const end=tokenBounds[board.units.indexOf(target)].slice(0,2)
+        const length=distance(start,end)
+        if(!length) continue
+        const inset=Math.min(12,length/4)/length
+        const dx=(end[0]-start[0])*inset,dy=(end[1]-start[1])*inset
+        ctx.moveTo(start[0]+dx,start[1]+dy)
+        ctx.lineTo(end[0]-dx,end[1]-dy)
+    }
+    if(casting){
+        const start=pos(board.units.find(u=>u.id===attack.id))
+        const launch=attack.windup+attack.charge
+        const progress=clamp(attack.missed?1-(elapsed-attack.impact)/attack.reel:(elapsed-launch)/(attack.impact-launch),0,1)
+        const dx=attack.contact[0]-start[0],dy=attack.contact[1]-start[1]
+        const length=Math.hypot(dx,dy)
+        if(progress>0 && length){
+            ctx.moveTo(...start)
+            const amplitude=Math.min(whipAmplitude,length*progress/4)*(1-progress**4)
+            if(attack.missed || progress===1) ctx.lineTo(start[0]+dx*progress,start[1]+dy*progress)
+            else for(let i=1;i<=whipSegments;i++){
+                const t=i/whipSegments
+                const wave=amplitude*Math.sin(Math.PI*t)*Math.sin(2*Math.PI*(whipWaves*t-progress))
+                ctx.lineTo(start[0]+dx*t*progress-dy*wave/length,start[1]+dy*t*progress+dx*wave/length)
+            }
+        }
+        if(board.reaction==null) redraw()
+    }
+    ctx.stroke()
+    ctx.restore()
+}
+function draw(time){
+    frame=0
+    if(floatersDirty){
+        floaters.clearRect(0,0,floaters.canvas.width,floaters.canvas.height)
+        floatersDirty=false
+    }
+    if(!world || !me) return
+    ctx.setTransform(dpr,0,0,dpr,0,0)
+    ctx.clearRect(0,0,width,height)
+    ctx.translate(view.x,view.y)
+    ctx.scale(view.z,view.z)
+    ctx.lineWidth=1
+    ctx.fillStyle=board.palette ? "rgb("+board.palette.fill.join(",")+")" : "#22262e"
+    ctx.fill(world)
+    ctx.strokeStyle=gridLineColor()
+    ctx.stroke(world)
+    const patches=Object.values(board.patches??{})
+    if(baseTiles.length) patches.unshift({...board.palette,cells:baseTiles})
+    for(const patch of patches){
+        const image=images.get(patch.image)
+        const size=40*(patch.image_scale??1)
+        ctx.fillStyle="rgb("+patch.fill.join(",")+")"
+        ctx.strokeStyle="rgb("+patch.line.join(",")+")"
+        const path=new Path2D()
+        for(const cell of patch.cells) path.addPath(hex(...cell))
+        ctx.fill(path)
+        if(image?.naturalWidth){
+            ctx.save()
+            ctx.clip(path)
+            for(const cell of patch.cells){
+                const [x,y]=center(...cell)
+                ctx.drawImage(image,x-size/2,y-size/2,size,size)
+            }
+            if(patch.image_opacity<1){
+                ctx.globalAlpha=1-patch.image_opacity
+                ctx.fill(path)
+            }
+            ctx.restore()
+        }
+        ctx.stroke(path)
+    }
+    for(const [cell,kind] of board.marks??[]){
+        const [r,g,b,a]=board.colors[kind]
+        ctx.fillStyle="rgba("+[r,g,b,a/255].join(",")+")"
+        ctx.fill(hex(...cell))
+    }
+    const attack=aimOption()
+    if(attack?.bands?.length){
+        ctx.save()
+        ctx.clip(world)
+        const progress=(time-aimStarted)/overlayDuration
+        const scale=easeOutBack(progress,overlayOvershoot)
+        if(progress<1) redraw()
+        const [x,y]=pos(me)
+        for(const [lo,hi,kind] of attack.bands){
+            circle([x,y],hi*scale)
+            if(lo) {ctx.moveTo(x+lo*scale,y);ctx.arc(x,y,lo*scale,0,2*Math.PI)}
+            ctx.fillStyle=kind?"#9b2d2396":"#e74c3ca5"
+            ctx.fill("evenodd")
+        }
+        ctx.restore()
+    }
+    if(target==="move"){
+        ctx.fillStyle="#2ecc71be"
+        const cells=me.moveCells ? me.moveCells.flat() : me.moves
+        const markers=new Path2D()
+        for(const cell of cells) markers.addPath(hex(...cell,.8))
+        ctx.fill(markers)
+    }
+    const elapsed=board.attack?.pausedAt??(animation?((board.reaction!=null?reactionStart:time)-animation.at)/1000:0)
+    const tokenBounds=[]
+    const burstEffects=[]
+    const labels=[]
+    const hitTime=board.reaction!=null?reactionStart:time
+    for(const u of board.units){
+        let p=pos(u)
+        if(animation?.id===u.id){
+            const a=animation
+            if(a.destination && elapsed<a.duration){
+                const t=Math.max(0,elapsed/a.duration)
+                const reach=a.reach*(t<a.contact ? (t/a.contact)**2 :
+                    1-easeOutBack((t-a.contact)/(1-a.contact),a.overshoot))
+                p=p.map((v,i)=>v+(a.destination[i]-v)*reach)
+                redraw()
+            } else if(a.from && elapsed<.3) {
+                p=p.map((v,i)=>v+(a.from[i]-v)*(1-elapsed/.3)**2)
+                redraw()
+            } else if(a.point && elapsed<a.impact+(a.retract??.42)) {
+                const len=distance(p,a.point)||1
+                const along=d=>p.map((v,i)=>v+(a.point[i]-v)*d/len)
+                if(elapsed<a.windup){
+                    ctx.lineWidth=12
+                    ctx.strokeStyle="#e74c3caa"
+                    ctx.beginPath();ctx.moveTo(...p);ctx.lineTo(...along(len*elapsed/a.windup));ctx.stroke()
+                }
+                const t=elapsed-a.windup
+                if(a.ranged && a.key!=="thorn_whip" && (board.attack?.pausedAt!=null || (t>a.charge && elapsed<a.impact))){
+                    const flight=a.impact-a.windup-a.charge
+                    const d=distance(p,a.contact??a.point)*(flight>0?clamp((t-a.charge)/flight,0,1):0)
+                    ctx.strokeStyle="#ffda8c";ctx.lineWidth=4
+                    if(a.beam) ctx.strokeStyle="#70cfff"
+                    ctx.beginPath();ctx.moveTo(...along(a.beam?0:Math.max(0,d-20)));ctx.lineTo(...along(d));ctx.stroke()
+                    if(board.attack?.pausedAt!=null){ctx.fillStyle=ctx.strokeStyle;circle(along(d),4);ctx.fill()}
+                }
+                const offset=t<0?-14*(1-(-t/a.windup)**3):t<a.charge?-14+(a.travel+14)*(t/a.charge)**2:a.travel*(1-easeOutBack((t-a.charge)/(a.retract??.42),2))
+                p=along(offset)
+                redraw()
+            }
+        }
+        const form=formAnimations.get(u.id)
+        if(form?.source && (form.paused??time)-form.start<formShrink) p=form.source
+        if(grappleAnimations.has(u.id)){
+            const offset=grappleOffset(u,hitTime)
+            p=[p[0]+offset[0],p[1]+offset[1]]
+        }
+        if(burstStarts.has(u.id)){
+            const spec=u.exploded?board.burstVfx?.explosion:board.burstVfx?.prime
+            const elapsed=Math.max(0,hitTime-burstStarts.get(u.id))
+            if(spec && elapsed*spec.fps<1000*spec.frames){
+                burstEffects.push([spec,Math.floor(elapsed*spec.fps/1000),p])
+            }else if(u.exploded && elapsed>=burstFade) burstStarts.delete(u.id)
+        }
+        if(u.burstRadius) p=[p[0]+drawBurstRange(u,p,hitTime),p[1]]
+        if(activeVfx?.id===u.id && activeVfx.shake){
+            const {duration,amplitude,cycles}=activeVfx.shake
+            const t=clamp((time-activeVfx.at)/(duration*1000),0,1)
+            p=[p[0],p[1]+amplitude*(1-t)*Math.sin(2*Math.PI*cycles*t)]
+        }
+        let hit=hitVisuals.get(u.id)
+        if(hit && hitTime-hit.at>=flashTime+closeTime){
+            hitVisuals.delete(u.id)
+            hit=null
+        }
+        if(hit){
+            const t=clamp((hitTime-hit.at)/hitShakeTime,0,1)
+            if(hit.shake && t<1) p=[p[0]+hitShakeAmplitude*(1-t)*Math.sin(2*Math.PI*hitShakeCycles*t),p[1]]
+            redraw()
+        }
+        const [portrait,radius]=formPose(u,time)
+        if(u.exploded){
+            tokenBounds.push([...p,0])
+            const start=burstStarts.get(u.id)
+            const progress=start==null?1:clamp((hitTime-start)/burstFade,0,1)
+            if(progress>=1) continue
+            const size=u.diameter*(1+(burstScale-1)*progress)
+            const image=images.get(portrait)
+            ctx.save()
+            ctx.globalAlpha=1-progress
+            if(image?.naturalWidth) ctx.drawImage(image,p[0]-size/2,p[1]-size/2,size,size)
+            ctx.restore()
+            redraw()
+            continue
+        }
+        tokenBounds.push([...p,u.echo && !u.hp ? 0 : radius])
+        if(!radius) continue
+        ctx.globalAlpha=u.echo?(u.hp ? .68 : 0):u.hp && !u.burrow?1:.35
+        if(u.id===me.id){
+            ctx.strokeStyle="#8ce5cf"
+            ctx.lineWidth=2
+            circle(p,radius);ctx.stroke()
+        }
+        const image=images.get(portrait)
+        const squish=proneScale(u,time)
+        ctx.save()
+        ctx.translate(...p)
+        if(animation?.id===u.id && animation.key==="spinning_axe"){
+            const a=animation, t=elapsed-a.windup
+            const angle=t<0?-spinWindupAngle*(1-(-t/a.windup)**3):
+                -spinWindupAngle+(360+spinWindupAngle)*easeOutBack(t/spinTime,1)
+            ctx.rotate(angle*rad)
+        }
+        ctx.scale(radius/20,radius/20*squish)
+        if(image?.naturalWidth) ctx.drawImage(image,-20,-20,40,40)
+        else {
+            ctx.fillStyle="#42546c";circle([0,0],18);ctx.fill()
+            ctx.fillStyle="white";ctx.font="16px system-ui";ctx.textAlign="center";ctx.fillText(u.name[0],0,6)
+        }
+        for(const side of u.sides??[]){
+            const angle=Math.PI/6+side*Math.PI/3
+            ctx.fillStyle="#ff9637"
+            circle([20*Math.cos(angle),20*Math.sin(angle)],3)
+            ctx.fill()
+        }
+        ctx.restore()
+        const selected=u.id===selectedId && !menu && u.hp>0
+        if(selected || hit) labels.push([u,p,radius,hit?hitTime:time,hit,selected])
+        ctx.globalAlpha=1
+    }
+    for(const effect of burstEffects) drawVfxFrame(...effect)
+    if(board.scenery?.length){
+        treeLayer ??= buildTreeLayer()
+        if(treeLayer){
+            updateTrees(tokenBounds,time)
+            ctx.drawImage(treeLayer,0,0,treeLayer.width/treeResolution,treeLayer.height/treeResolution)
+        }
+    }
+    drawWhips(elapsed,tokenBounds)
+    aimPoints.forEach((point,i)=>{
+        ctx.strokeStyle="#8ce5cf";ctx.lineWidth=2
+        circle(point,18-i*3);ctx.stroke()
+    })
+    if(board.reaction!=null && !board.redirect){
+        const reactor=board.units.find(u=>u.id===board.reaction)
+        const [x,y]=pos(reactor)
+        ctx.strokeStyle="#deb0ff"
+        ctx.lineWidth=2
+        ctx.beginPath()
+        ctx.arc(x,y-35,13,-Math.PI/2,-Math.PI/2+Math.PI*2*clamp(1-(time-reactionStart)/(1000*board.reactionTime),0,1))
+        ctx.stroke()
+        ctx.fillStyle="white";ctx.font="bold 16px system-ui";ctx.textAlign="center"
+        ctx.fillText(Math.max(0,Math.ceil(board.reactionTime-(time-reactionStart)/1000)),x,y-35)
+        redraw()
+    }
+    if(activeVfx) drawVfx(time)
+    for(const label of labels) drawTokenInfo(...label)
+    const levels=new Map()
+    for(let j=0;j<actionFloaters.length;){
+        const f=actionFloaters[j]
+        const index=board.units.findIndex(u=>u.id===f.id)
+        if(index<0 || time-f.at>=1000*f.duration){
+            actionFloaters.splice(j,1)
+            continue
+        }
+        const level=levels.get(f.id)??0
+        drawActionFloater(floaters,time,tokenBounds[index],f,level)
+        levels.set(f.id,level+1)
+        j++
+    }
+    floatersDirty=!!(actionFloaters.length || resultFloater)
+    if(resultFloater) drawResultFloater(floaters,time)
+    if(menu) positionWheel()
+}
+const rad=Math.PI/180
+function wheelArc(x,y,r){
+    const visible=angle=>{
+        const px=x+r*Math.cos(angle*rad), py=y+r*Math.sin(angle*rad)
+        return px>=0 && px<=width && py>=0 && py<=height
+    }
+    let start=0
+    while(start<360 && visible(start)) start++
+    if(start===360) return [-150,360]
+    let run=0, longest=0, first=0
+    for(let angle=start+1;angle<=start+360;angle++){
+        run=visible(angle)?run+1:0
+        if(run>longest){
+            longest=run
+            first=angle-run+1
+        }
+    }
+    return [first+1,Math.max(3,longest-2)]
+}
+function wheelRadius(){
+    return Math.min(mobile()?170:140,(width-8)/2,(height-8)/2)
+}
+function positionWheel(hovered=null){
+    const root=$("wheel")
+    const [x,y]=screen(pos(me))
+    const outer=mobile()?170:140, inner=mobile()?42:34
+    const scale=wheelRadius()/outer
+    const [start,span]=wheelArc(x,y,outer*scale)
+    const buttons=Array.from(root.children)
+    const gap=mobile()?5:4
+    const total=buttons.length+(hovered ? 0.7 : 0)
+    root.style.left=x+"px"
+    root.style.top=y+"px"
+    root.style.transform="scale("+scale+")"
+    let angle=start
+    for(const b of buttons){
+        const sector=span*(b===hovered?1.7:1)/total
+        const mid=(angle+sector/2)*rad
+        const shape=[]
+        for(const radius of [outer,inner]){
+            for(let j=0;j<=48;j++){
+                const t=radius===outer?j/48:1-j/48
+                const a=(angle+gap/2+t*(sector-gap))*rad
+                shape.push((outer+radius*Math.cos(a))+"px "+(outer+radius*Math.sin(a))+"px")
+            }
+        }
+        b.style.width=b.style.height=2*outer+"px"
+        b.style.clipPath="polygon("+shape.join(",")+")"
+        const caption=b.firstElementChild
+        const radius=(outer+inner)/2
+        caption.style.left=(outer+radius*Math.cos(mid))+"px"
+        caption.style.top=(outer+radius*Math.sin(mid))+"px"
+        caption.style.fontSize=clamp((span/buttons.length-gap)*rad*radius/4.4,mobile()?10:8,mobile()?19:16)+"px"
+        angle+=sector
+    }
+}
+function wheel(which){
+    if(!live || (board.busy && which!=="reaction") || pending || !me.hp) return
+    canvas.style.cursor="grab"
+    selectToken(me.id)
+    menu=which
+    target=null
+    aimPoints=[]
+    const root=$("wheel")
+    root.hidden=false
+    root.replaceChildren()
+    const turn=(me.summoner??me.id)===board.turn, action=turn && me.action
+    const powers=me.powers??[]
+    const group=name=>powers.filter(p=>p.menu===name).map(p=>[p.name,()=>p.aim?aim(p.key):send("power",{key:p.key}),p.enabled!==false])
+    const buttons={
+        utility:group("utility"),spells:group("spells"),prepare:group("prepare"),haste:group("haste"),reaction:group("reaction"),
+        main:[["Action",()=>wheel("actions"),action],["Bonus Action",()=>wheel("bonus"),turn && (me.bonuses.length>0 || powers.some(p=>p.menu==="bonus"))],["Move",()=>aim("move"),!!me.moves.length,"("+me.speed+"ft)"],[me.prone?"Stand Up":"Prone",()=>send("prone"),me.canProne,null,me.prone]],
+        actions:[["Attack",()=>wheel("attacks"),action && me.attacks.some(a=>a.ready!==false)],["General Utility",()=>wheel("ddd"),action && me.other!==false]],
+        attacks:me.attacks.map(a=>[a.name,()=>a.instant?send("attack",{key:a.key,x:me.center[0],y:me.center[1]}):aim(a.key),action && a.ready!==false,a.counter]),
+        ddd:me.generalActions.map(key=>[key[0].toUpperCase()+key.slice(1),()=>send("ddd",{key}),action]),
+        bonus:me.bonuses.map(key=>[key.split("_").map(word=>word[0].toUpperCase()+word.slice(1)).join(" "),()=>send("bonus",{key}),turn])
+    }[menu]
+    if(menu==="main" && me.summoner==null) buttons.push(["End Turn",()=>send("end"),turn])
+    if(menu==="actions" || menu==="bonus") buttons.push(...group(menu))
+    for(const [key,label,where] of [["utility","Special","main"],["haste","Haste","main"],["spells","Spells","actions"],["prepare","Prepare","actions"]]){
+        if(menu===where && powers.some(p=>p.menu===key)) buttons.push([label,()=>wheel(key),true])
+    }
+    const parent={attacks:"actions",ddd:"actions",actions:"main",bonus:"main",spells:"actions",prepare:"actions",utility:"main",haste:"main"}[menu]
+    if(parent) buttons.unshift(["Cancel",()=>wheel(parent),true])
+    for(const [label,handler,on,sub,active] of buttons){
+        const b=node("button",null,"sector")
+        if(active) b.classList.add("active")
+        b.disabled=!on
+        b.onclick=handler
+        b.onpointerenter=e=>{
+            if(e.pointerType==="mouse" && on) positionWheel(b)
+        }
+        b.onpointerleave=e=>{
+            if(e.pointerType==="mouse" && menu && b.isConnected) positionWheel()
+        }
+        const caption=node("span",label.replaceAll(" ","\n"))
+        if(sub) caption.append(node("small",sub))
+        b.append(caption)
+        root.append(b)
+    }
+    positionWheel()
+    redraw()
+}
+function aim(key){
+    closeMenu()
+    target=key
+    const option=aimOption()
+    if(option && option.menu!=="reaction" && !board.redirect){
+        const [tag,color]=announcementStyles[option.kind??(option.menu?"action":"attack")]
+        announceAction({...announcementTiming,id:me.id,label:option.name,tag,color})
+    }
+    aimStarted=performance.now()
+    canvas.style.cursor="crosshair"
+    redraw()
+}
+function aimOption(){
+    return me.attacks.find(a=>a.key===target)??me.powers?.find(a=>a.key===target && a.aim)
+}
+function cancelAim(){
+    if(board.redirect) return
+    if(target) wheel(target==="move"?"main":aimOption()?.menu??"attacks")
+    else closeMenu()
+}
+const hitTest=document.createElement("canvas").getContext("2d")
+function tap(p){
+    if(!live || !me || pending) return
+    if(board.busy && !(board.reaction===me.id && aimOption()?.menu==="reaction")) return
+    input.blur()
+    const at=point(p)
+    const own=me.moveCells && me.cells.some(c=>hitTest.isPointInPath(hex(...c),...at))
+    if((own || distance(at,pos(me))<=(target?20:Math.max(20,15/view.z))) && !["arcane_touch","geyser","whirlpool","erupt","flood","replenish"].includes(target)){
+        if(menu || target) cancelAim()
+        else if(selectedId===me.id) wheel("main")
+        else if(me.hp>0) selectToken(me.id)
+        return
+    }
+    if(target==="move"){
+        const offset=pos(me).map((v,i)=>v-center(me.x,me.y)[i])
+        const score=c=>distance(at,center(...c).map((v,i)=>v+offset[i]))
+        const cell=me.moves.filter((c,i)=>(me.moveCells?.[i]??[c]).some(tile=>
+            hitTest.isPointInPath(hex(...tile),...at)
+        )).sort((a,b)=>score(a)-score(b))[0]
+        if(cell) send("move",{x:cell[0],y:cell[1]})
+        else {
+            const other=board.units.find(u=>u!==me && u.hp && (u===playerUnit || u.summoner===playerUnit.id) && distance(at,pos(u))<=20)
+            if(!other) return cancelAim()
+            closeMenu()
+            selectToken(other.id)
+        }
+    } else if(target){
+        const attack=aimOption()
+        if(!attack || !hitTest.isPointInPath(world,...at)) return cancelAim()
+        if(distance(at,pos(me))>attack.bands.at(-1)[1]) return
+        if(aimPoints.length+1<(attack.points??(target==="eldritch_blast"?2:1))){
+            aimPoints.push(at)
+            redraw()
+            return
+        }
+        const args={key:target,x:at[0],y:at[1]}
+        if(target==="eldritch_blast") args.second=aimPoints[0]
+        else if(aimPoints.length) args.prior=aimPoints
+        send(attack.menu?"power":"attack",args)
+    } else {
+        const other=board.units.find(u=>u.hp>0 && (distance(at,pos(u))<=20 ||
+            u.cells?.some(c=>hitTest.isPointInPath(hex(...c),...at))))
+        closeMenu()
+        selectToken(other?.id??null)
+    }
+}
+const xy=e=>[e.clientX,e.clientY-canvas.getBoundingClientRect().top]
+function measure(){
+    const [a,b]=pointers.values()
+    return {mid:a.map((v,i)=>(v+b[i])/2),span:Math.max(10,distance(a,b))}
+}
+canvas.onpointerdown=e=>{
+    if(!world || pointers.size>=2) return
+    input.blur()
+    canvas.setPointerCapture(e.pointerId)
+    pointers.set(e.pointerId,xy(e))
+    if(pointers.size===2){pinch=measure();pan=null}
+    else pan={start:xy(e),moved:false}
+}
+canvas.onpointermove=e=>{
+    if(!pointers.has(e.pointerId)) return
+    const prev=pointers.get(e.pointerId), now=xy(e)
+    pointers.set(e.pointerId,now)
+    if(pinch){
+        const next=measure()
+        zoom(pinch.mid,next.mid,view.z*next.span/pinch.span)
+        pinch=next
+    } else if(pan && (pan.moved || distance(pan.start,now)>5)){
+        zoom(pan.moved?prev:pan.start,now,view.z)
+        pan.moved=true
+    }
+}
+canvas.onpointerup=canvas.onpointercancel=e=>{
+    if(!pointers.delete(e.pointerId)) return
+    if(e.type==="pointerup" && pan && !pan.moved && distance(xy(e),pan.start)<6) tap(xy(e))
+    pinch=null
+    pan=pointers.size?{moved:true}:null
+}
+canvas.onwheel=e=>{
+    e.preventDefault()
+    if(world) zoom(xy(e),xy(e),view.z*Math.exp(-e.deltaY*.0017))
+}
+window.onkeydown=e=>{if(e.key==="Escape" && !board?.redirect){if(!menu && !target) selectToken(null);closeMenu();input.blur()}}
+window.onresize=resize
+resize()
+function joinTable(){
+    $("register").hidden=true
+    $("welcome").textContent="who u playin"
+    if(!room || !/^[A-Za-z0-9_-]{1,64}$/.test(room) || !ticket){
+        $("explain").textContent="Open the table link from your DM to choose a character."
+        return
+    }
+    $("explain").textContent="Waiting for the DM to open the table."
+    crypto.subtle.digest("SHA-256",new TextEncoder().encode(client)).then(hash=>{
+        receipt=hexBytes(new Uint8Array(hash))
+        connect()
+    })
+}
+
+
+function cleanName(value){
+    const name=value?.trim().replace(/\s+/g," ")
+    return name && name.length<=40 && !/[\p{C}]/u.test(name)?name:""
+}
+$("register").onsubmit=e=>{
+    e.preventDefault()
+    playerName=cleanName($("playerName").value)
+    if(!playerName){
+        $("explain").textContent="Enter a name to continue."
+        $("playerName").focus()
+        return
+    }
+    try{localStorage.setItem(nameKey,playerName)}catch{}
+    joinTable()
+}
+try{playerName=cleanName(localStorage.getItem(nameKey))}catch{}
+if(playerName) joinTable()
+else $("playerName").focus()
