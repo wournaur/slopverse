@@ -96,6 +96,7 @@ function seatMessage(kind,actor){
     if(!table || socket?.readyState!==1) return
     socket.send(JSON.stringify({kind,actor,client,ticket,session:table.session,hidden:document.hidden,playerName:kind==="claim"?playerName:undefined}))
 }
+$("spectate").onclick=()=>update(table,null)
 function showChoices(){
     const row=$("tokens")
     const available=table.units.filter(u=>u.playable)
@@ -103,6 +104,8 @@ function showChoices(){
     $("join").classList.add("picking")
     $("explain").textContent=available.length?"":"Waiting for playable characters."
     row.hidden=!available.length
+    $("spectate").hidden=false
+    $("spectate").disabled=choosing!=null
     const old=new Map(Array.from(row.children,b=>[b.dataset.id,b]))
     for(const u of available){
         const id=String(u.id)
@@ -136,7 +139,14 @@ function showChoices(){
     }
     for(const button of old.values()) button.remove()
 }
+function syncHallucination(actor){
+    document.body.classList.toggle("hallucinating",!!actor?.hallucinating)
+}
+function battlefieldPortrait(id,portrait){
+    return playerUnit?.hallucinationTokens?.[id]??portrait
+}
 function leaveBoard(){
+    syncHallucination(null)
     $("sheet").close()
     playerUnit=me=board=pending=choosing=null
     input.value=""
@@ -182,6 +192,7 @@ function waiting(){
     if(!board){
         choosing=null
         $("tokens").hidden=true
+        $("spectate").hidden=true
         $("explain").textContent="Waiting for the DM to open the table."
     }
 }
@@ -216,7 +227,11 @@ function connect() {
             if(!url.startsWith("data:image/png;base64,")) return
             const img = new Image()
             img.onload = ()=>{
+                for(const spec of Object.values(board?.sporeEffects??{})){
+                    if(msg.key===spec.image) tintedSheet(img,spec)
+                }
                 if(board?.scenery?.some(([key])=>key===msg.key)) treeLayer=null
+                if(board?.palette?.image===msg.key || Object.values(board?.patches??{}).some(p=>p.image===msg.key)) groundLayer=null
                 redraw()
             }
             img.src = url
@@ -322,6 +337,36 @@ function grappleOffset(u,time){
     const reach=g.kind==="pull"?1-(1-p)**3:easeOutBack(p,g.overshoot)
     return g.origin.map((v,i)=>v+(g.goal[i]-v)*reach)
 }
+let sporeClouds=[]
+const conditionStarts=new Map()
+function syncSpores(next,previous,fresh){
+    const now=performance.now()
+    const clock=next.reaction!=null?reactionStart:now
+    const affected=next.conditionVisuals??[]
+    for(const [key,old] of conditionStarts){
+        if(!affected.some(event=>event.id===old.id && event.kind===old.kind)) conditionStarts.delete(key)
+    }
+    for(const event of affected){
+        const key=event.kind+":"+event.id
+        const old=conditionStarts.get(key)
+        if(fresh || old?.started!==event.started){
+            conditionStarts.set(key,{...event,at:clock-(fresh?event.elapsed*1000:0)})
+        }else if(previous?.reaction!=null && next.reaction==null){
+            old.at+=now-reactionStart
+        }
+    }
+    if(fresh) sporeClouds=[]
+    if(previous?.reaction!=null && next.reaction==null){
+        for(const cloud of sporeClouds) cloud.at+=now-reactionStart
+    }
+    for(const event of next.spores??[]){
+        if(!fresh && previous.spores?.some(old=>old.id===event.id && old.started===event.started)) continue
+        const at=next.reaction!=null?reactionStart:now
+        const sources=visionSources()
+        if(sources.length && sources.every(u=>event.blocked?.includes(u.id))) continue
+        sporeClouds.push({...event,at:at-(fresh?event.elapsed*1000:0)})
+    }
+}
 const burstStarts=new Map()
 const burstGrow=400, burstOvershoot=1.7, burstShake=2, burstHz=13, burstFade=200, burstScale=4
 function syncBursts(next,previous,fresh){
@@ -331,7 +376,10 @@ function syncBursts(next,previous,fresh){
         for(const [id,start] of burstStarts) burstStarts.set(id,start+now-reactionStart)
     }
     for(const u of next.units){
-        if(!u.burstRadius && !u.exploded) continue
+        if(!u.burstRadius && !u.exploded){
+            burstStarts.delete(u.id)
+            continue
+        }
         const old=previous?.units.find(v=>v.id===u.id)
         if(fresh){
             if(u.burstRadius) burstStarts.set(u.id,now-burstGrow)
@@ -340,18 +388,37 @@ function syncBursts(next,previous,fresh){
         }
     }
 }
-function drawBurstRange(u,p,time){
-    const elapsed=Math.max(0,time-burstStarts.get(u.id))
-    const radius=u.burstRadius*easeOutBack(elapsed/burstGrow,burstOvershoot)
+let fissurePointer=null
+function drawFissure(p,direction,length,scale){
+    const half=board.sporeEffects.fissure.size*scale/2
     ctx.save()
     ctx.clip(world)
-    circle(p,radius)
+    ctx.translate(...p)
+    ctx.rotate(Math.atan2(direction[1],direction[0]))
+    ctx.beginPath()
+    ctx.rect(0,-half,length*scale,2*half)
     ctx.fillStyle="#e8303041"
     ctx.fill()
     ctx.strokeStyle="#ff4343dc"
     ctx.lineWidth=2
     ctx.stroke()
     ctx.restore()
+}
+function drawBurstRange(u,p,time){
+    const elapsed=Math.max(0,time-burstStarts.get(u.id))
+    const scale=easeOutBack(elapsed/burstGrow,burstOvershoot)
+    if(u.fissureDirection) drawFissure(p,u.fissureDirection,u.burstRadius,scale)
+    else{
+        ctx.save()
+        ctx.clip(world)
+        circle(p,u.burstRadius*scale)
+        ctx.fillStyle="#e8303041"
+        ctx.fill()
+        ctx.strokeStyle="#ff4343dc"
+        ctx.lineWidth=2
+        ctx.stroke()
+        ctx.restore()
+    }
     redraw()
     return burstShake*Math.sin(2*Math.PI*burstHz*elapsed/1000)
 }
@@ -484,18 +551,79 @@ function updateHealth(unit,fresh){
         spellHealth=null
     }
 }
+const soundMasks=new WeakMap()
+let movementSounds=[]
+function drawMovementSounds(time){
+    for(const sound of movementSounds){
+        const age=sound.elapsed+(board.reaction==null?Math.max(0,time-sound.at)/1000:0)
+        if(age>=sound.duration) continue
+        if(board.reaction==null) redraw()
+        const image=images.get(battlefieldPortrait(sound.id,sound.portrait))
+        if(!image?.naturalWidth) continue
+        let mask=soundMasks.get(image)
+        if(!mask){
+            mask=document.createElement("canvas")
+            mask.width=image.naturalWidth
+            mask.height=image.naturalHeight
+            const tint=mask.getContext("2d")
+            tint.drawImage(image,0,0)
+            tint.globalCompositeOperation="source-in"
+            tint.fillStyle="white"
+            tint.fillRect(0,0,mask.width,mask.height)
+            soundMasks.set(image,mask)
+        }
+        const [x,y]=sound.point, d=sound.diameter
+        ctx.save()
+        ctx.globalAlpha=sound.alpha*clamp(Math.min(age,sound.duration-age)/sound.fade,0,1)
+        ctx.drawImage(mask,x-d/2,y-d/2,d,d)
+        ctx.restore()
+    }
+}
+let hiddenTokens=new Set(), resultBlocked=false
+function visionSources(){
+    return board.units.filter(u=>u.vision?.owner===playerUnit.id && (u.hp>0 || u===playerUnit))
+}
+function updateSight(){
+    const sources=visionSources()
+    hiddenTokens=new Set(sources[0]?.vision.hidden)
+    for(const {vision} of sources){
+        for(const id of hiddenTokens) if(!vision.hidden.includes(id)) hiddenTokens.delete(id)
+    }
+    const at=performance.now()
+    movementSounds=(board.sounds??[]).filter(s=>hiddenTokens.has(s.id) &&
+        sources.some(u=>s.listeners.includes(u.id))).map(s=>({...s,at}))
+    resultBlocked=sources.length>0 && sources.every(u=>board.result?.blocked?.includes(u.id))
+}
 function update(next,actor) {
     const fresh = !board || next.session!==board.session || actor?.id!==playerUnit?.id
     const previous = board
-    if(fresh || next.cols!==previous.cols || next.rows!==previous.rows ||
-       JSON.stringify(next.scenery)!==JSON.stringify(previous.scenery)) treeLayer=null
+    const mapChanged=fresh || next.cols!==previous.cols || next.rows!==previous.rows ||
+        JSON.stringify(next.rowSpans)!==JSON.stringify(previous.rowSpans)
+    if(mapChanged){
+        treeFades=[]
+        treeLayer=null
+    }else if(JSON.stringify(next.scenery)!==JSON.stringify(previous.scenery)){
+        const added=next.scenery.length-previous.scenery.length
+        if(treeLayer && added>0 && JSON.stringify(next.scenery.slice(added))===JSON.stringify(previous.scenery)){
+            treeLayer=buildTreeLayer(next,treeLayer)
+        }else treeLayer=null
+    }
+    if(mapChanged || ["palette","marks","colors"].some(key=>
+        JSON.stringify(next[key])!==JSON.stringify(previous[key])) ||
+        (JSON.stringify(next.patches)!==JSON.stringify(previous.patches) && !onlyMyceliumGrew(previous,next))) groundLayer=null
     board=next
     playerUnit=actor
+    syncHallucination(actor)
+    updateSight()
     me=controlledUnit(board.reaction)??controlledUnit(fresh?null:selectedId)??playerUnit
     $("join").hidden=true
     if(fresh){
         actionFloaters.length=0
         resultFloater=activeVfx=null
+        for(const spec of Object.values(next.sporeEffects??{})){
+            const image=images.get(spec?.image)
+            if(image?.naturalWidth) tintedSheet(image,spec)
+        }
     }
     if(next.vfx && (fresh || next.vfx.started!==previous.vfx?.started)){
         activeVfx={fps:14,size:80,columns:next.vfx.frames??1,rows:1,start:0,frames:1,...next.vfx,at:performance.now()}
@@ -509,7 +637,7 @@ function update(next,actor) {
             announceAction(event)
         }
     }
-    if(fresh || next.cols!==previous.cols || next.rows!==previous.rows) {
+    if(mapChanged) {
         resumeMove=false
         selectToken(null)
         if(fresh){
@@ -526,7 +654,7 @@ function update(next,actor) {
         closeMenu()
         for(const u of board.units){
             const old=previous.units.find(v=>v.id===u.id)
-            if(!old && u.summoner!=null && u.portrait==="tokens/lyn (soldier).png"){
+            if(!old && (u.portrait==="tokens/spore minion.png" || (u.summoner!=null && u.portrait==="tokens/lyn (soldier).png"))){
                 formAnimations.set(u.id,{start:performance.now(),radius:0,duration:soldierPopTime})
             }else if(old && (old.diameter!==u.diameter || old.portrait!==u.portrait)){
                 const start=performance.now()
@@ -549,6 +677,7 @@ function update(next,actor) {
             formAnimations.set(event.id,{start:swapTime-event.elapsed*1000,portrait,radius,swap:true,source:event.source})
             if(animation?.id===event.id && animation.from) animation=null
         }
+        if(previous.attack && !next.attack) animation=null
         if(moved && !swaps.some(s=>s.id===moved.id) && !next.grapples?.some(g=>g.id===moved.id && g.kind==="drag")){
             animation={id:moved.id,from:pos(previous.units.find(v=>v.id===moved.id)),at:performance.now()}
         }
@@ -556,9 +685,8 @@ function update(next,actor) {
         if(next.attack && (!previous.attack || next.attack.started!==previous.attack.started)){
             animation={...next.attack,at:performance.now()-(next.attack.beam && next.attack.travel===0 ? 1000*(next.attack.windup+next.attack.charge) : 0)}
         }
-        if(previous.attack && !next.attack) animation=null
     }
-    if(selectedId!=null && !board.units.some(u=>u.id===selectedId && u.hp>0)) selectToken(null)
+    if(selectedId!=null && !board.units.some(u=>u.id===selectedId && u.hp>0 && !hiddenTokens.has(u.id))) selectToken(null)
     let reopen=false
     const reply=board.replies.find(([id])=>id===pending?.nonce)
     if(reply){
@@ -575,7 +703,7 @@ function update(next,actor) {
     status(true)
     if(board.reaction!=null && (fresh || previous.reaction!==board.reaction ||
         (previous.attack?.pausedAt!=null && next.attack?.pausedAt==null))) reactionStart=performance.now()
-    if(previous?.reaction!=null && board.reaction==null && animation && next.attack?.started===previous.attack?.started){
+    if(previous?.reaction!=null && board.reaction==null && animation && !animation.from && next.attack?.started===previous.attack?.started){
         if(previous.attack?.pausedAt!=null) animation.at=performance.now()-previous.attack.pausedAt*1000
         else animation.at+=performance.now()-reactionStart
     }
@@ -587,6 +715,8 @@ function update(next,actor) {
         }
     }
     syncBursts(next,previous,fresh)
+    syncSpores(next,previous,fresh)
+    syncGrowth(next,previous,fresh)
     syncGrapples(next,previous,fresh)
     updateHits(next,previous,fresh)
     if(me && board.reaction===me.id){
@@ -605,7 +735,7 @@ function update(next,actor) {
     $("round").textContent="Round "+board.round
     const order=$("initiative")
     order.replaceChildren()
-    for(const u of board.units.filter(u=>u.hp>0 && !u.echo && u.summoner==null).sort((a,b)=>b.initiative-a.initiative)){
+    for(const u of board.units.filter(u=>u.hp>0 && !u.echo && u.summoner==null && (u.initiativeLeader??u.id)===u.id).sort((a,b)=>b.initiative-a.initiative)){
         const slot=node("div",null,u.id===board.turn?"turn":"")
         slot.setAttribute("aria-label",u.name)
         slot.append(avatar(node("img"),u.portrait),node("b",u.initiative))
@@ -655,10 +785,20 @@ document.addEventListener("pointerdown",e=>{
 })
 const chatTimeout=10000
 let chatTimer
+function resetChatTimer(){
+    clearTimeout(chatTimer)
+    chatTimer=setTimeout(()=>{
+        if(!input.value && $("speakers").hidden) toggleChat(false)
+    },chatTimeout)
+}
+input.addEventListener("input",()=>{
+    if(chatTimer && !input.value) resetChatTimer()
+})
 function toggleChat(open,automatic=false) {
     clearTimeout(chatTimer)
     if(!open) speakerMenu(false)
-    if(open && automatic) chatTimer=setTimeout(()=>toggleChat(false),chatTimeout)
+    chatTimer=null
+    if(open && automatic) resetChatTimer()
     $("chat").classList.toggle("closed",!open)
     $("toggle").setAttribute("aria-expanded",String(open))
     $("toggle").lastElementChild.textContent=open?"−":"+"
@@ -678,13 +818,143 @@ function hex(x,y,scale=1){
 function gridLineColor(){
     return board.palette ? "rgb("+board.palette.line.join(",")+")" : "#78788e"
 }
-let baseTiles=[]
+function onlyMyceliumGrew(previous,next){
+    const cells=next.patches?.mycelium?.cells
+    if(!cells || !next.growth?.length) return false
+    const old=previous.patches?.mycelium?.cells??[]
+    const added=new Set(next.growth.filter(e=>e.kind==="mycelium").map(e=>e.cell.join(",")))
+    const known=new Set(old.map(cell=>cell.join(",")))
+    if(cells.length<=known.size) return false
+    for(const cell of cells){
+        const key=cell.join(",")
+        if(!known.delete(key) && !added.has(key)) return false
+    }
+    return !known.size && JSON.stringify({...previous.patches,mycelium:null})===JSON.stringify({...next.patches,mycelium:null})
+}
+const growth=new Map()
+function syncGrowth(next,previous,fresh){
+    const now=performance.now()
+    if(fresh) growth.clear()
+    if(previous?.reaction!=null && next.reaction==null){
+        for(const event of growth.values()) event.at+=now-reactionStart
+    }
+    for(const event of next.growth??[]){
+        const key=event.kind+event.cell
+        if(!fresh && previous.growth?.some(old=>old.kind+old.cell===key && old.started===event.started)) continue
+        const at=next.reaction!=null?reactionStart:now
+        growth.set(key,{...event,at:at-event.elapsed*1000,scale:0})
+    }
+}
+function updateGrowth(time){
+    for(const [key,event] of growth){
+        const progress=(time-event.at)/(event.duration*1000)
+        if(progress>=1){
+            growth.delete(key)
+            if(event.kind==="mycelium" && groundLayer){
+                const ground=groundLayer.getContext("2d")
+                paintMycelium(ground,event.cell,1)
+                for(const [cell,kind] of board.marks??[]){
+                    if(cell[0]!==event.cell[0] || cell[1]!==event.cell[1]) continue
+                    const [r,g,b,a]=board.colors[kind]
+                    ground.fillStyle="rgba("+[r,g,b,a/255].join(",")+")"
+                    ground.fill(hex(...cell))
+                }
+            }
+        }else{
+            event.scale=easeOutBack(progress,event.overshoot)
+            if(board.reaction==null) redraw()
+        }
+    }
+}
+const myceliumTextures=new WeakMap()
+function myceliumTexture(image,size){
+    const pixels=Math.round(size*treeResolution)
+    let texture=myceliumTextures.get(image)
+    if(texture?.width===pixels) return texture
+    texture=document.createElement("canvas")
+    texture.width=texture.height=pixels
+    const c=texture.getContext("2d")
+    c.imageSmoothingQuality="high"
+    c.drawImage(image,0,0,pixels,pixels)
+    myceliumTextures.set(image,texture)
+    return texture
+}
+function paintMycelium(ctx,cell,scale){
+    const tile=board.patches?.mycelium
+    if(!tile) return
+    const image=images.get(tile.image)
+    const path=hex(...cell,scale)
+    ctx.save()
+    ctx.fillStyle="rgb("+tile.fill.join(",")+")"
+    ctx.fill(path)
+    ctx.strokeStyle="rgb("+tile.line.join(",")+")"
+    ctx.lineWidth=scale
+    ctx.stroke(path)
+    if(image?.naturalWidth){
+        const [x,y]=center(...cell), size=40*tile.image_scale
+        const width=size*scale
+        ctx.clip(hex(...cell,scale*39/40))
+        ctx.globalAlpha=Math.round(255*tile.image_opacity)/255
+        ctx.drawImage(myceliumTexture(image,size),x-width/2,y-width/2,width,width)
+    }
+    ctx.restore()
+}
+let baseTiles=[], groundLayer=null
+function buildGroundLayer(){
+    const layer=mapLayer()
+    const ctx=layer.getContext("2d")
+    ctx.lineWidth=1
+    ctx.fillStyle=board.palette ? "rgb("+board.palette.fill.join(",")+")" : "#22262e"
+    ctx.fill(world)
+    ctx.strokeStyle=gridLineColor()
+    ctx.stroke(world)
+    const patches=Object.values(board.patches??{})
+    if(baseTiles.length) patches.unshift({...board.palette,cells:baseTiles})
+    for(const patch of patches){
+        if(patch===board.patches?.mycelium){
+            for(const cell of patch.cells){
+                if(!growth.has("mycelium"+cell)) paintMycelium(ctx,cell,1)
+            }
+            continue
+        }
+        const image=images.get(patch.image)
+        const size=40*(patch.image_scale??1)
+        ctx.fillStyle="rgb("+patch.fill.join(",")+")"
+        ctx.strokeStyle="rgb("+patch.line.join(",")+")"
+        const path=new Path2D()
+        const cells=patch.cells
+        for(const cell of cells) path.addPath(hex(...cell))
+        ctx.fill(path)
+        if(image?.naturalWidth){
+            ctx.save()
+            ctx.clip(path)
+            for(const cell of cells){
+                const [x,y]=center(...cell)
+                ctx.drawImage(image,x-size/2,y-size/2,size,size)
+            }
+            if(patch.image_opacity<1){
+                ctx.globalAlpha=1-patch.image_opacity
+                ctx.fill(path)
+            }
+            ctx.restore()
+        }
+        ctx.stroke(path)
+    }
+    for(const [cell,kind] of board.marks??[]){
+        const [r,g,b,a]=board.colors[kind]
+        ctx.fillStyle="rgba("+[r,g,b,a/255].join(",")+")"
+        ctx.fill(hex(...cell))
+    }
+    return layer
+}
 function buildMap(){
     mapWidth=2*R+(board.cols-1)*step
     mapHeight=40*board.rows+20
     world=new Path2D()
     baseTiles=[]
     for(let x=0;x<board.cols;x++) for(let y=0;y<board.rows;y++){
+        const span=board.rowSpans?.[y]
+        if(span && (x<span[0] || x>span[1])) continue
         world.addPath(hex(x,y))
         if(board.palette?.image) baseTiles.push([x,y])
     }
@@ -713,7 +983,7 @@ function fit(){
 }
 function zoom(old,now,z){
     const [x,y]=point(old)
-    view.z=clamp(z,Math.min(.35,width/mapWidth),4)
+    view.z=clamp(z,Math.min(.35,(width-38)/mapWidth,(height-90)/mapHeight),4)
     view.x=clamp(now[0]-x*view.z,width/2-mapWidth*view.z,width/2)
     view.y=clamp(now[1]-y*view.z,height/2-mapHeight*view.z,height/2)
     redraw()
@@ -731,30 +1001,92 @@ function circle(p,r){
     ctx.arc(...p,r,0,Math.PI*2)
 }
 const treeResolution=2, treeFadeTime=300, treeFadeOvershoot=1.2, treeCoverAlpha=.25
-let treeLayer=null, treeFades=[]
-function buildTreeLayer(){
-    if(!board.scenery.every(([key])=>images.get(key)?.naturalWidth)) return null
+const propTintTime=500
+let treeLayer=null, treeFades=[], treeCoverage=null, treeTints=null
+function mapLayer(){
     const layer=document.createElement("canvas")
     layer.width=Math.ceil(mapWidth)*treeResolution
     layer.height=Math.ceil(mapHeight)*treeResolution
     layer.getContext("2d").scale(treeResolution,treeResolution)
-    const trunks=new Set((board.treeCenters??[]).map(cell=>cell.join(",")))
-    treeFades=board.scenery.map(([key,col,row,angle,diameter])=>{
+    return layer
+}
+function buildTreeLayer(state=board,layer=null){
+    if(!state.scenery.every(([key])=>images.get(key)?.naturalWidth)) return null
+    const trunks=new Set((state.treeCenters??[]).map(cell=>cell.join(",")))
+    const previous=new Map(treeFades.map(tree=>[tree.key,tree]))
+    treeFades=state.scenery.map(([key,col,row,angle,diameter])=>{
         const [x,y]=center(col,row)
         const pad=Math.ceil(diameter/Math.SQRT2)+1
         const marker=trunks.has(col+","+row)?hex(col,row):null
-        return {x,y,pad,diameter,angle,marker,sprite:images.get(key),alpha:null,origin:1,target:1,start:0}
+        const id=key+":"+col+","+row
+        const old=previous.get(id)
+        if(layer && old) return old
+        return {key:id,x,y,pad,diameter,angle,marker,sprite:images.get(key),alpha:null,
+            growthKey:key==="battlemap/mushroom.png"?"mushroom"+[col,row]:null,
+            origin:old?.origin??1,target:old?.target??1,start:old?.start??0}
     })
+    treeCoverage=null
+    layer??=mapLayer()
+    if(state.units?.some(u=>u.hoverTime) && treeFades.some(tree=>tree.growthKey)) layer.mushrooms??=mapLayer()
     return layer
 }
 function treeOpacity(tree,time){
     const amount=easeOutBack((time-tree.start)/treeFadeTime,treeFadeOvershoot)
     return Math.min(1,tree.origin+(tree.target-tree.origin)*amount)
 }
+function updatePropTint(tree,tint,time){
+    const target=tint?tintedSheet(tree.sprite,{tint}):tree.sprite
+    if(target!==tree.tintTarget){
+        tree.tintFrom=tree.paint??tree.sprite
+        tree.tintTarget=target
+        tree.tintStart=time
+        if(tree.tintFrom===tree.mix) tree.mix=null
+    }
+    const p=Math.min(1,Math.max(0,(time-tree.tintStart)/propTintTime))
+    if(p===1 || tree.tintFrom===target){
+        tree.paint=target
+        tree.tintFrom=target
+        tree.mix=null
+        return false
+    }
+    if(!tree.mix){
+        tree.mix=document.createElement("canvas")
+        tree.mix.width=tree.sprite.naturalWidth
+        tree.mix.height=tree.sprite.naturalHeight
+    }
+    const amount=p*p*(3-2*p)
+    const c=tree.mix.getContext("2d")
+    c.globalCompositeOperation="copy"
+    c.globalAlpha=1-amount
+    c.drawImage(tree.tintFrom,0,0)
+    c.globalCompositeOperation="lighter"
+    c.globalAlpha=amount
+    c.drawImage(target,0,0)
+    tree.paint=tree.mix
+    return true
+}
 function updateTrees(tokens,time){
+    const tints=playerUnit?.propTints
+    if(treeCoverage && treeTints===tints && !growth.size && tokens.length===treeCoverage.length &&
+       tokens.every(([x,y,r],i)=>{
+           const old=treeCoverage[i]
+           return old[0]===x && old[1]===y && old[2]===r && old[3]===board.units[i].hoverTime
+       })) return
     const dirty=[]
-    for(const tree of treeFades){
-        const covered=tokens.some(([x,y,r])=>r>0 && Math.hypot(tree.x-x,tree.y-y)<tree.diameter/2+r-.01)
+    let moving=!!growth.size
+    treeTints=tints
+    for(const [index,tree] of treeFades.entries()){
+        const previous=tree.paint
+        const blending=updatePropTint(tree,tints?.[index],time)
+        if(blending){
+            moving=true
+            redraw()
+        }
+        const covered=tokens.some(([x,y,r],i)=>{
+            if(!r || (tree.growthKey && board.units[i].hoverTime)) return false
+            const dx=tree.x-x, dy=tree.y-y, reach=tree.diameter/2+r-.01
+            return dx*dx+dy*dy<reach*reach
+        })
         const target=covered?treeCoverAlpha:1
         if(target!==tree.target){
             tree.origin=treeOpacity(tree,time)
@@ -762,20 +1094,34 @@ function updateTrees(tokens,time){
             tree.start=time
         }
         const alpha=treeOpacity(tree,time)
-        if(alpha!==tree.alpha){
+        const scale=growth.get(tree.growthKey)?.scale??1
+        if(blending || previous!==tree.paint || alpha!==tree.alpha || scale!==tree.scale){
+            tree.scale=scale
             tree.alpha=alpha
             dirty.push(tree)
         }
-        if(time-tree.start<treeFadeTime && tree.origin!==tree.target) redraw()
+        if(time-tree.start<treeFadeTime && tree.origin!==tree.target){
+            moving=true
+            redraw()
+        }
     }
+    treeCoverage=moving?null:tokens.map((bounds,i)=>[...bounds,board.units[i].hoverTime])
     if(!dirty.length) return
-    const trees=treeLayer.getContext("2d")
+    if(treeLayer.mushrooms){
+        paintTrees(treeLayer.mushrooms,dirty.filter(tree=>tree.growthKey),true)
+        paintTrees(treeLayer,dirty.filter(tree=>!tree.growthKey),false)
+    }else paintTrees(treeLayer,dirty,null)
+}
+function paintTrees(layer,dirty,mushrooms){
+    if(!dirty.length) return
+    const trees=layer.getContext("2d")
     trees.save()
     trees.beginPath()
     for(const {x,y,pad} of dirty) trees.rect(Math.floor(x)-pad,y-pad,2*pad+1,2*pad)
     trees.clip()
     trees.clearRect(0,0,Math.ceil(mapWidth),Math.ceil(mapHeight))
-    for(const {x,y,pad,alpha,angle,sprite,diameter,marker} of treeFades){
+    for(const {x,y,pad,alpha,angle,paint,diameter,marker,scale,growthKey} of treeFades){
+        if(mushrooms!==null && !!growthKey!==mushrooms) continue
         if(!dirty.some(t=>Math.abs(t.x-x)<=pad+t.pad && Math.abs(t.y-y)<=pad+t.pad)) continue
         trees.save()
         if(alpha<1 && marker){
@@ -786,8 +1132,9 @@ function updateTrees(tokens,time){
         }
         trees.globalAlpha=alpha
         trees.translate(x,y)
+        trees.scale(scale,scale)
         trees.rotate(angle*Math.PI/180)
-        trees.drawImage(sprite,-diameter/2,-diameter/2,diameter,diameter)
+        trees.drawImage(paint,-diameter/2,-diameter/2,diameter,diameter)
         trees.restore()
     }
     trees.restore()
@@ -837,9 +1184,10 @@ function drawTokenInfo(u,p,radius,time,hit,selected){
     const hp=hit ? u.hp+(hit.hp-u.hp)*left : u.id===me?.id && health ? health.value : u.hp
     const temp=(u.temp??0)*(1-left)+(hit?.temp??0)*left
     const ratio=clamp(hp/Math.max(1,u.max),0,1)
-    const color=ratio>=.9999?"#2ecc71":ratio>.5?"#f1c40f":ratio>.15?"#e67e22":"#e74c3c"
+    const [color,label]=ratio>=.9999?["#2ecc71","Healthy"]:ratio>.5?["#f1c40f","Injured"]:ratio>.15?["#e67e22","Bloodied"]:["#e74c3c","Critical"]
+    const caption=u.hiddenHp?label:Math.round(hp)+"/"+u.max+(Math.round(temp)?" ("+Math.round(temp)+")":"")
     ctx.save()
-    const bars=[[barY,Math.round(hp)+"/"+u.max+(Math.round(temp)?" ("+Math.round(temp)+")":""),color,ratio,Math.min(1,temp/u.max)]]
+    const bars=[[barY,caption,color,ratio,Math.min(1,temp/u.max)]]
     if(u.spellPoints){
         const sp=u.id===me?.id && spellHealth ? spellHealth.value : u.spellPoints.value
         bars.push([barY+extra*scale,Math.round(sp)+"/"+u.spellPoints.max,"#3489f5",sp/u.spellPoints.max,0])
@@ -881,11 +1229,15 @@ function drawVfx(time){
         activeVfx=null
         return
     }
-    drawVfxFrame(v,frame,v.point)
+    if(!hiddenTokens.has(v.id)) drawVfxFrame(v,frame,v.point)
 }
-const greenSheets=new WeakMap()
-function greenSheet(image,tint){
-    if(greenSheets.has(image)) return greenSheets.get(image)
+const tintedSheets=new WeakMap()
+function tintedSheet(image,spec){
+    const tint=spec.green_tint
+    const key=spec.tint?.join(",")??(spec.white_tint?"white":tint)
+    if(!tintedSheets.has(image)) tintedSheets.set(image,new Map())
+    const cache=tintedSheets.get(image)
+    if(cache.has(key)) return cache.get(key)
     const sheet=document.createElement("canvas")
     sheet.width=image.naturalWidth
     sheet.height=image.naturalHeight
@@ -894,11 +1246,18 @@ function greenSheet(image,tint){
     const pixels=c.getImageData(0,0,sheet.width,sheet.height)
     const data=pixels.data
     for(let i=0;i<data.length;i+=4){
-        data[i+1]=data[i]
-        data[i]=tint*data[i]+(1-tint)*data[i+2]
+        if(spec.white_tint || spec.tint){
+            const light=.4*data[i]+.5*data[i+1]+.1*data[i+2]
+            data[i]=light*(spec.tint?.[0]??1)
+            data[i+1]=light*(spec.tint?.[1]??1)
+            data[i+2]=light*(spec.tint?.[2]??1)
+        }else{
+            data[i+1]=data[i]
+            data[i]=tint*data[i]+(1-tint)*data[i+2]
+        }
     }
     c.putImageData(pixels,0,0)
-    greenSheets.set(image,sheet)
+    cache.set(key,sheet)
     return sheet
 }
 function drawVfxFrame(v,frame,[x,y]){
@@ -907,7 +1266,7 @@ function drawVfxFrame(v,frame,[x,y]){
     if(!image?.naturalWidth) return
     const w=image.naturalWidth/v.columns, h=image.naturalHeight/v.rows
     const index=frame+(v.start??0)
-    const source=v.green_tint==null?image:greenSheet(image,v.green_tint)
+    const source=v.tint || v.white_tint || v.green_tint!=null?tintedSheet(image,v):image
     ctx.drawImage(source,index%v.columns*w,Math.floor(index/v.columns)*h,w,h,
         x-v.size/2,y-v.size/2,v.size,v.size)
 }
@@ -921,6 +1280,7 @@ function drawResultFloater(ctx,time){
         return
     }
     redraw()
+    if(resultBlocked) return
     const progress=elapsed/f.duration
     const zoom=clamp(view.z,1,2)
     const scale=zoom*easeOutBack(elapsed/f.pop,f.overshoot)
@@ -1053,8 +1413,8 @@ function drawWhips(elapsed,tokenBounds){
     for(const target of board.units){
         if(target.restrainedBy==null || !target.hp) continue
         const caster=board.units.find(u=>u.id===target.restrainedBy)
-        if(!caster?.hp) continue
-        const start=tokenBounds[board.units.indexOf(caster)].slice(0,2)
+        if(!caster?.hp || hiddenTokens.has(caster.id) || hiddenTokens.has(target.id)) continue
+        const start=formAnimations.get(caster.id)?.source?pos(caster):tokenBounds[board.units.indexOf(caster)].slice(0,2)
         const end=tokenBounds[board.units.indexOf(target)].slice(0,2)
         const length=distance(start,end)
         if(!length) continue
@@ -1063,7 +1423,7 @@ function drawWhips(elapsed,tokenBounds){
         ctx.moveTo(start[0]+dx,start[1]+dy)
         ctx.lineTo(end[0]-dx,end[1]-dy)
     }
-    if(casting){
+    if(casting && !hiddenTokens.has(attack.id)){
         const start=pos(board.units.find(u=>u.id===attack.id))
         const launch=attack.windup+attack.charge
         const progress=clamp(attack.missed?1-(elapsed-attack.impact)/attack.reel:(elapsed-launch)/(attack.impact-launch),0,1)
@@ -1084,6 +1444,54 @@ function drawWhips(elapsed,tokenBounds){
     ctx.stroke()
     ctx.restore()
 }
+function slamScale(age,pose){
+    const amount=age<pose.charge?(Math.max(0,age)/pose.charge)**2:
+        1-easeOutBack((age-pose.charge)/pose.recover,pose.overshoot)
+    return [1+(pose.wide-1)*amount,1+(pose.tall-1)*amount]
+}
+function drawUnitToken(u,p,portrait,radius,time,elapsed){
+    ctx.globalAlpha=u.echo?(u.hp ? .68 : 0):u.hp && !u.burrow?1:.35
+    if(u.id===me?.id){
+        ctx.strokeStyle="#8ce5cf"
+        ctx.lineWidth=2
+        circle(p,radius);ctx.stroke()
+    }
+    const image=images.get(portrait)
+    const squish=proneScale(u,time)
+    ctx.save()
+    ctx.translate(...p)
+    if(animation?.id===u.id && animation.key==="spinning_axe"){
+        const a=animation, t=elapsed-a.windup
+        const angle=t<0?-spinWindupAngle*(1-(-t/a.windup)**3):
+            -spinWindupAngle+(360+spinWindupAngle)*easeOutBack(t/spinTime,1)
+        ctx.rotate(angle*rad)
+    }
+    ctx.scale(radius/20,radius/20*squish)
+    if(sporeClouds.length){
+        const slam=sporeClouds.findLast(c=>c.id===u.id && board.sporeEffects?.[c.kind]?.squash)
+        if(slam){
+            const age=((board.reaction!=null?reactionStart:time)-slam.at)/1000
+            const pose=board.sporeEffects[slam.kind].squash
+            if(age<pose.charge+pose.recover){
+                ctx.scale(...slamScale(age,pose))
+                redraw()
+            }
+        }
+    }
+    if(image?.naturalWidth) ctx.drawImage(image,-20,-20,40,40)
+    else {
+        ctx.fillStyle="#42546c";circle([0,0],18);ctx.fill()
+        ctx.fillStyle="white";ctx.font="16px system-ui";ctx.textAlign="center";ctx.fillText(u.name[0],0,6)
+    }
+    for(const side of u.sides??[]){
+        const angle=Math.PI/6+side*Math.PI/3
+        ctx.fillStyle="#ff9637"
+        circle([20*Math.cos(angle),20*Math.sin(angle)],3)
+        ctx.fill()
+    }
+    ctx.restore()
+    ctx.globalAlpha=1
+}
 function draw(time){
     frame=0
     if(floatersDirty){
@@ -1092,46 +1500,37 @@ function draw(time){
     }
     if(!world || !board) return
     ctx.setTransform(dpr,0,0,dpr,0,0)
-    ctx.clearRect(0,0,width,height)
+    if(board.rowSpans){
+        ctx.fillStyle="black"
+        ctx.fillRect(0,0,width,height)
+    }else ctx.clearRect(0,0,width,height)
     ctx.translate(view.x,view.y)
     ctx.scale(view.z,view.z)
+    if(growth.size) updateGrowth(board.reaction!=null?reactionStart:time)
+    if(!groundLayer) groundLayer=buildGroundLayer()
+    ctx.drawImage(groundLayer,0,0,groundLayer.width/treeResolution,groundLayer.height/treeResolution)
+    for(const {kind,cell,scale} of growth.values()){
+        if(kind==="mycelium" && scale>0) paintMycelium(ctx,cell,scale)
+    }
     ctx.lineWidth=1
-    ctx.fillStyle=board.palette ? "rgb("+board.palette.fill.join(",")+")" : "#22262e"
-    ctx.fill(world)
-    ctx.strokeStyle=gridLineColor()
-    ctx.stroke(world)
-    const patches=Object.values(board.patches??{})
-    if(baseTiles.length) patches.unshift({...board.palette,cells:baseTiles})
-    for(const patch of patches){
-        const image=images.get(patch.image)
-        const size=40*(patch.image_scale??1)
-        ctx.fillStyle="rgb("+patch.fill.join(",")+")"
-        ctx.strokeStyle="rgb("+patch.line.join(",")+")"
-        const path=new Path2D()
-        for(const cell of patch.cells) path.addPath(hex(...cell))
-        ctx.fill(path)
-        if(image?.naturalWidth){
-            ctx.save()
-            ctx.clip(path)
-            for(const cell of patch.cells){
-                const [x,y]=center(...cell)
-                ctx.drawImage(image,x-size/2,y-size/2,size,size)
-            }
-            if(patch.image_opacity<1){
-                ctx.globalAlpha=1-patch.image_opacity
-                ctx.fill(path)
-            }
-            ctx.restore()
-        }
-        ctx.stroke(path)
-    }
-    for(const [cell,kind] of board.marks??[]){
-        const [r,g,b,a]=board.colors[kind]
-        ctx.fillStyle="rgba("+[r,g,b,a/255].join(",")+")"
-        ctx.fill(hex(...cell))
-    }
     const attack=aimOption()
-    if(attack?.bands?.length){
+    if(target==="disperse_thorn_whip"){
+        const progress=(time-aimStarted)/overlayDuration
+        if(progress<1) redraw()
+        ctx.fillStyle="#e74c3ca5"
+        for(const unit of board.units){
+            const holder=board.units.find(u=>u.id===unit.restrainedBy)
+            if(!hiddenTokens.has(unit.id) && unit.hp && holder?.hp && (holder===me || holder.summoner===me.id)){
+                circle(pos(unit),(unit.diameter/2+6)*easeOutBack(progress,overlayOvershoot))
+                ctx.fill()
+            }
+        }
+    }else if(target==="fissure" && fissurePointer && attack){
+        const progress=(time-aimStarted)/overlayDuration
+        if(progress<1) redraw()
+        const p=pos(me), at=point(fissurePointer)
+        drawFissure(p,[at[0]-p[0],at[1]-p[1]],attack.bands[0][1],easeOutBack(progress,overlayOvershoot))
+    }else if(attack?.bands?.length){
         ctx.save()
         ctx.clip(world)
         const progress=(time-aimStarted)/overlayDuration
@@ -1147,7 +1546,7 @@ function draw(time){
         ctx.restore()
     }
     if(target==="move"){
-        ctx.fillStyle="#2ecc71be"
+        ctx.fillStyle=me.moveUsesKi?"#ffd700be":"#2ecc71be"
         const cells=me.moveCells ? me.moveCells.flat() : me.moves
         const markers=new Path2D()
         for(const cell of cells) markers.addPath(hex(...cell,.8))
@@ -1155,11 +1554,16 @@ function draw(time){
     }
     const elapsed=board.attack?.pausedAt??(animation?((board.reaction!=null?reactionStart:time)-animation.at)/1000:0)
     const tokenBounds=[]
+    const hovering=[]
     const burstEffects=[]
     const labels=[]
     const hitTime=board.reaction!=null?reactionStart:time
     for(const u of board.units){
         let p=pos(u)
+        if(hiddenTokens.has(u.id)){
+            tokenBounds.push([...p,0])
+            continue
+        }
         if(animation?.id===u.id){
             const a=animation
             if(a.destination && elapsed<a.duration){
@@ -1168,8 +1572,10 @@ function draw(time){
                     1-easeOutBack((t-a.contact)/(1-a.contact),a.overshoot))
                 p=p.map((v,i)=>v+(a.destination[i]-v)*reach)
                 redraw()
-            } else if(a.from && elapsed<.3) {
-                p=p.map((v,i)=>v+(a.from[i]-v)*(1-elapsed/.3)**2)
+            } else if(a.from && elapsed<(u.hoverTime??.3)) {
+                const t=clamp(elapsed/(u.hoverTime??.3),0,1)
+                const reach=u.hoverTime?t*t*(3-2*t):1-(1-t)**2
+                p=p.map((v,i)=>a.from[i]+(v-a.from[i])*reach)
                 redraw()
             } else if(a.point && elapsed<a.impact+(a.retract??.42)) {
                 const len=distance(p,a.point)||1
@@ -1183,10 +1589,13 @@ function draw(time){
                 if(a.ranged && a.key!=="thorn_whip" && (board.attack?.pausedAt!=null || (t>a.charge && elapsed<a.impact))){
                     const flight=a.impact-a.windup-a.charge
                     const d=distance(p,a.contact??a.point)*(flight>0?clamp((t-a.charge)/flight,0,1):0)
-                    ctx.strokeStyle="#ffda8c";ctx.lineWidth=4
-                    if(a.beam) ctx.strokeStyle="#70cfff"
-                    ctx.beginPath();ctx.moveTo(...along(a.beam?0:Math.max(0,d-20)));ctx.lineTo(...along(d));ctx.stroke()
-                    if(board.attack?.pausedAt!=null){ctx.fillStyle=ctx.strokeStyle;circle(along(d),4);ctx.fill()}
+                    if(a.key==="slingshot"){
+                        ctx.fillStyle="#ffffff";circle(along(d),4);ctx.fill()
+                    }else{
+                        ctx.strokeStyle=a.beam?"#70cfff":"#ffda8c";ctx.lineWidth=4
+                        ctx.beginPath();ctx.moveTo(...along(a.beam?0:Math.max(0,d-20)));ctx.lineTo(...along(d));ctx.stroke()
+                        if(board.attack?.pausedAt!=null){ctx.fillStyle=ctx.strokeStyle;circle(along(d),4);ctx.fill()}
+                    }
                 }
                 const offset=t<0?-14*(1-(-t/a.windup)**3):t<a.charge?-14+(a.travel+14)*(t/a.charge)**2:a.travel*(1-easeOutBack((t-a.charge)/(a.retract??.42),2))
                 p=along(offset)
@@ -1199,7 +1608,7 @@ function draw(time){
             const offset=grappleOffset(u,hitTime)
             p=[p[0]+offset[0],p[1]+offset[1]]
         }
-        if(burstStarts.has(u.id)){
+        if(!u.chargingSlam && burstStarts.has(u.id)){
             const spec=u.exploded?board.burstVfx?.explosion:board.burstVfx?.prime
             const elapsed=Math.max(0,hitTime-burstStarts.get(u.id))
             if(spec && elapsed*spec.fps<1000*spec.frames){
@@ -1222,7 +1631,8 @@ function draw(time){
             if(hit.shake && t<1) p=[p[0]+hitShakeAmplitude*(1-t)*Math.sin(2*Math.PI*hitShakeCycles*t),p[1]]
             redraw()
         }
-        const [portrait,radius]=formPose(u,time)
+        const [token,radius]=formPose(u,time)
+        const portrait=battlefieldPortrait(u.id,token)
         if(u.exploded){
             tokenBounds.push([...p,0])
             const start=burstStarts.get(u.id)
@@ -1239,53 +1649,45 @@ function draw(time){
         }
         tokenBounds.push([...p,u.echo && !u.hp ? 0 : radius])
         if(!radius) continue
-        ctx.globalAlpha=u.echo?(u.hp ? .68 : 0):u.hp && !u.burrow?1:.35
-        if(u.id===me?.id){
-            ctx.strokeStyle="#8ce5cf"
-            ctx.lineWidth=2
-            circle(p,radius);ctx.stroke()
+        for(const event of conditionStarts.values()){
+            if(!u.hp || event.id!==u.id) continue
+            const spec=board.sporeEffects[event.kind]
+            const frame=Math.floor(Math.max(0,hitTime-event.at)*spec.fps/1000)
+            if(frame<spec.frames) burstEffects.push([{...spec,size:Math.round(u.diameter*spec.scale)},frame,p])
         }
-        const image=images.get(portrait)
-        const squish=proneScale(u,time)
-        ctx.save()
-        ctx.translate(...p)
-        if(animation?.id===u.id && animation.key==="spinning_axe"){
-            const a=animation, t=elapsed-a.windup
-            const angle=t<0?-spinWindupAngle*(1-(-t/a.windup)**3):
-                -spinWindupAngle+(360+spinWindupAngle)*easeOutBack(t/spinTime,1)
-            ctx.rotate(angle*rad)
-        }
-        ctx.scale(radius/20,radius/20*squish)
-        if(image?.naturalWidth) ctx.drawImage(image,-20,-20,40,40)
-        else {
-            ctx.fillStyle="#42546c";circle([0,0],18);ctx.fill()
-            ctx.fillStyle="white";ctx.font="16px system-ui";ctx.textAlign="center";ctx.fillText(u.name[0],0,6)
-        }
-        for(const side of u.sides??[]){
-            const angle=Math.PI/6+side*Math.PI/3
-            ctx.fillStyle="#ff9637"
-            circle([20*Math.cos(angle),20*Math.sin(angle)],3)
-            ctx.fill()
-        }
-        ctx.restore()
+        if(u.hoverTime) hovering.push([u,p,portrait,radius])
+        else drawUnitToken(u,p,portrait,radius,time,elapsed)
         const selected=u.id===selectedId && !menu && u.hp>0
         if(selected || hit) labels.push([u,p,radius,hit?hitTime:time,hit,selected])
-        ctx.globalAlpha=1
     }
-    for(const effect of burstEffects) drawVfxFrame(...effect)
     if(board.scenery?.length){
         treeLayer ??= buildTreeLayer()
         if(treeLayer){
             updateTrees(tokenBounds,time)
-            ctx.drawImage(treeLayer,0,0,treeLayer.width/treeResolution,treeLayer.height/treeResolution)
+            const low=treeLayer.mushrooms
+            if(low) ctx.drawImage(low,0,0,low.width/treeResolution,low.height/treeResolution)
         }
     }
+    for(const token of hovering) drawUnitToken(...token,time,elapsed)
+    if(sporeClouds.length){
+        sporeClouds=sporeClouds.filter(cloud=>{
+            const spores=board.sporeEffects?.[cloud.kind]
+            if(!spores) return false
+            const frame=Math.floor(Math.max(0,hitTime-cloud.at)*spores.fps/1000)
+            if(frame>=spores.frames) return false
+            drawVfxFrame(spores,frame,cloud.point)
+            return true
+        })
+    }
+    for(const effect of burstEffects) drawVfxFrame(...effect)
+    if(treeLayer) ctx.drawImage(treeLayer,0,0,treeLayer.width/treeResolution,treeLayer.height/treeResolution)
+    drawMovementSounds(time)
     drawWhips(elapsed,tokenBounds)
     aimPoints.forEach((point,i)=>{
         ctx.strokeStyle="#8ce5cf";ctx.lineWidth=2
         circle(point,18-i*3);ctx.stroke()
     })
-    if(board.reaction!=null && !board.redirect){
+    if(board.reaction!=null && !board.redirect && !hiddenTokens.has(board.reaction)){
         const reactor=board.units.find(u=>u.id===board.reaction)
         const [x,y]=pos(reactor)
         ctx.strokeStyle="#deb0ff"
@@ -1308,7 +1710,7 @@ function draw(time){
             continue
         }
         const level=levels.get(f.id)??0
-        drawActionFloater(floaters,time,tokenBounds[index],f,level)
+        if(!hiddenTokens.has(f.id)) drawActionFloater(floaters,time,tokenBounds[index],f,level)
         levels.set(f.id,level+1)
         j++
     }
@@ -1383,19 +1785,19 @@ function wheel(which){
     const root=$("wheel")
     root.hidden=false
     root.replaceChildren()
-    const turn=(me.summoner??me.id)===board.turn, action=turn && me.action
+    const turn=(me.initiativeLeader??me.summoner??me.id)===board.turn, action=turn && me.action
     const powers=me.powers??[]
     const group=name=>powers.filter(p=>p.menu===name).map(p=>[p.name,()=>p.aim?aim(p.key):send("power",{key:p.key}),p.enabled!==false])
     const buttons={
         utility:group("utility"),spells:group("spells"),prepare:group("prepare"),haste:group("haste"),reaction:group("reaction"),
         main:[["Action",()=>wheel("actions"),action],["Bonus Action",()=>wheel("bonus"),turn && (me.bonuses.length>0 || powers.some(p=>p.menu==="bonus"))],["Move",()=>aim("move"),!!me.moves.length,"("+me.speed+"ft)"],[me.prone?"Stand Up":"Prone",()=>send("prone"),me.canProne,null,me.prone]],
-        actions:[["Attack",()=>wheel("attacks"),action && me.attacks.some(a=>a.ready!==false)],["General Utility",()=>wheel("ddd"),action && me.other!==false]],
+        actions:[["Attack",()=>wheel("attacks"),action && (me.attacks.some(a=>a.ready!==false) || powers.some(p=>p.menu==="attacks"))],["General Utility",()=>wheel("ddd"),action && me.other!==false]],
         attacks:me.attacks.map(a=>[a.name,()=>a.instant?send("attack",{key:a.key,x:me.center[0],y:me.center[1]}):aim(a.key),action && a.ready!==false,a.counter]),
         ddd:me.generalActions.map(key=>[key[0].toUpperCase()+key.slice(1),()=>send("ddd",{key}),action]),
         bonus:me.bonuses.map(key=>[key.split("_").map(word=>word[0].toUpperCase()+word.slice(1)).join(" "),()=>send("bonus",{key}),turn])
     }[menu]
     if(menu==="main" && me.summoner==null) buttons.push(["End Turn",()=>send("end"),turn])
-    if(menu==="actions" || menu==="bonus") buttons.push(...group(menu))
+    if(menu==="actions" || menu==="attacks" || menu==="bonus") buttons.push(...group(menu))
     for(const [key,label,where] of [["utility","Special","main"],["haste","Haste","main"],["spells","Spells","actions"],["prepare","Prepare","actions"]]){
         if(menu===where && powers.some(p=>p.menu===key)) buttons.push([label,()=>wheel(key),true])
     }
@@ -1422,6 +1824,7 @@ function wheel(which){
 }
 function aim(key){
     closeMenu()
+    fissurePointer=null
     target=key
     const option=aimOption()
     if(option && option.menu!=="reaction" && !board.redirect){
@@ -1470,7 +1873,7 @@ function tap(p){
     } else if(target){
         const attack=aimOption()
         if(!attack || !hitTest.isPointInPath(world,...at)) return cancelAim()
-        if(distance(at,pos(me))>attack.bands.at(-1)[1]) return
+        if(attack.bands.length && distance(at,pos(me))>attack.bands.at(-1)[1]) return
         if(aimPoints.length+1<(attack.points??(target==="eldritch_blast"?2:1))){
             aimPoints.push(at)
             redraw()
@@ -1481,7 +1884,7 @@ function tap(p){
         else if(aimPoints.length) args.prior=aimPoints
         send(attack.menu?"power":"attack",args)
     } else {
-        const other=board.units.find(u=>u.hp>0 && (distance(at,pos(u))<=20 ||
+        const other=board.units.find(u=>u.hp>0 && !hiddenTokens.has(u.id) && (distance(at,pos(u))<=20 ||
             u.cells?.some(c=>hitTest.isPointInPath(hex(...c),...at))))
         closeMenu()
         selectToken(other?.id??null)
@@ -1501,6 +1904,10 @@ canvas.onpointerdown=e=>{
     else pan={start:xy(e),moved:false}
 }
 canvas.onpointermove=e=>{
+    if(target==="fissure"){
+        fissurePointer=xy(e)
+        redraw()
+    }
     if(!pointers.has(e.pointerId)) return
     const prev=pointers.get(e.pointerId), now=xy(e)
     pointers.set(e.pointerId,now)
