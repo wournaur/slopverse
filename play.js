@@ -90,7 +90,8 @@ function status(connected) {
     live = connected
     document.body.classList.toggle("live",live)
     $("status").textContent = live ? "Connected" : "Waiting for DM"
-    input.disabled = $("send").disabled = $("speaker").disabled = !live || !playerUnit || !!pending?.chat
+    input.disabled = $("send").disabled = !live || !!pending?.chat
+    $("speaker").disabled = !playerUnit || input.disabled
     if (!live) closeMenu()
 }
 function seatMessage(kind,actor){
@@ -254,10 +255,10 @@ function connect() {
     }
 }
 function send(kind, args={}) {
-    if (!live || !playerUnit || pending || socket.readyState!==1) return
+    if (!live || (!playerUnit && kind!=="ooc") || pending || socket.readyState!==1) return
     const nonce = hexBytes(crypto.getRandomValues(new Uint8Array(16)))
     const chat=kind==="chat" || kind==="ooc"
-    const text = JSON.stringify({kind,...args,actor:chat?playerUnit.id:me.id,ticket,client,nonce,session:board.session,revision:board.revision})
+    const text = JSON.stringify({kind,...args,actor:chat?playerUnit?.id:me.id,playerName:playerUnit?undefined:playerName,ticket,client,nonce,session:board.session,revision:board.revision})
     if(new TextEncoder().encode(text).length > 2000) return notice("Message too long for this table.")
     pending = {nonce,chat,at:Date.now(),kind:args.key==="dash"?"dash":kind}
     socket.send(text)
@@ -593,7 +594,9 @@ function drawMovementSounds(time){
 const mushroomHideTime=300, visiblePoses=new Map(), concealing=new Map()
 let hiddenTokens=new Set(), resultBlocked=false
 function visionSources(){
-    return board.units.filter(u=>u.vision?.owner===playerUnit.id && (u.hp>0 || u===playerUnit))
+    if(playerUnit) return board.units.filter(u=>u.vision?.owner===playerUnit.id && (u.hp>0 || u===playerUnit))
+    const players=new Set(board.units.filter(u=>u.playable).map(u=>u.id))
+    return board.units.filter(u=>u.vision && players.has(u.vision.owner) && (u.hp>0 || u.playable))
 }
 function updateSight(){
     const sources=visionSources()
@@ -751,13 +754,10 @@ function update(next,actor) {
         }else if(menu!=="reaction" && aimOption()?.menu!=="reaction" && !pending) wheel("reaction")
     }else if(reopen) wheel("main")
     $("spectator").hidden=!!playerUnit
-    $("profile").hidden=$("compose").hidden=!playerUnit
-    if(playerUnit){
-        showActor(fresh)
-        showSpeaker()
-    }else{
-        speakerMenu(false)
-    }
+    $("profile").hidden=!playerUnit
+    if(playerUnit) showActor(fresh)
+    else speakerMenu(false)
+    showSpeaker()
     $("round").textContent="Round "+board.round
     const order=$("initiative")
     order.replaceChildren()
@@ -775,20 +775,21 @@ function update(next,actor) {
 function showSpeaker(){
     const portrait=$("sender")
     const badge=$("speaker").querySelector(".initials")
-    avatar(portrait,playerUnit.portrait)
-    portrait.hidden=ooc || portrait.hidden
-    badge.hidden=!ooc
+    const asPlayer=!playerUnit || ooc
+    avatar(portrait,playerUnit?.portrait)
+    portrait.hidden=asPlayer || portrait.hidden
+    badge.hidden=!asPlayer
     badge.textContent=initials(playerName)
-    avatar($("asCharacter").firstElementChild,playerUnit.portrait)
-    $("asCharacter").lastElementChild.textContent=playerUnit.name
+    avatar($("asCharacter").firstElementChild,playerUnit?.portrait)
+    $("asCharacter").lastElementChild.textContent=playerUnit?.name??""
     $("asPlayer").firstElementChild.textContent=badge.textContent
     $("asPlayer").lastElementChild.textContent=playerName+" · OOC"
-    $("asCharacter").setAttribute("aria-pressed",String(!ooc))
-    $("asPlayer").setAttribute("aria-pressed",String(ooc))
-    const speaker=ooc?playerName+" · OOC":playerUnit.name
+    $("asCharacter").setAttribute("aria-pressed",String(!asPlayer))
+    $("asPlayer").setAttribute("aria-pressed",String(asPlayer))
+    const speaker=asPlayer?playerName+" · OOC":playerUnit.name
     input.placeholder="Message as "+speaker
     $("speaker").setAttribute("aria-label","Chat as "+speaker)
-    form.classList.toggle("ooc",ooc)
+    form.classList.toggle("ooc",asPlayer)
 }
 function speakerMenu(open){
     $("speakers").hidden=!open
@@ -833,7 +834,7 @@ function toggleChat(open,automatic=false) {
 $("toggle").onclick=()=>toggleChat($("chat").classList.contains("closed"))
 form.onsubmit=e=>{
     e.preventDefault()
-    if(input.value.trim()) send(ooc?"ooc":"chat",{text:input.value.trim()})
+    if(input.value.trim()) send(!playerUnit || ooc?"ooc":"chat",{text:input.value.trim()})
 }
 function hex(x,y,scale=1){
     const [cx,cy]=center(x,y), path=new Path2D()
