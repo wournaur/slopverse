@@ -156,7 +156,7 @@ main:has(#chat:not(.closed)) nav{bottom:auto;top:12px}
 .sheetGrid{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin-bottom:10px}
 .sheetCell{width:calc((100% + 8px)/var(--cols) - 8px);background:#202837;border-radius:14px;padding:10px 12px;font-size:17px;overflow-wrap:anywhere;display:flex;flex-direction:column;gap:4px}
 .sheetCell div{color:#bdcbe0}
-.sheetCell small{color:#8ce5cf;order:1}
+.sheetCell small,.spellCost{color:#8ce5cf;order:1}
 .entries .sheetCell{text-align:left;line-height:1.5;padding:14px 18px}
 .skills .sheetCell{flex-direction:row;align-items:center;text-align:left}
 .skills small{order:0;font-size:12px;margin-left:auto}

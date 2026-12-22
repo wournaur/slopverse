@@ -28,8 +28,9 @@ const view = {x:0, y:0, z:1}
 const R = 40 / Math.sqrt(3), step = 1.5 * R
 const center = (x,y) => [R+x*step,20+40*y+20*(x%2)]
 const pos = u => u.center ?? center(u.x,u.y)
-const screen = ([x,y]) => [view.x+x*view.z,view.y+y*view.z]
-const point = ([x,y]) => [(x-view.x)/view.z,(y-view.y)/view.z]
+let shakeX=0, shakeY=0, tremorAt=0
+const screen = ([x,y]) => [view.x+shakeX+x*view.z,view.y+shakeY+y*view.z]
+const point = ([x,y]) => [(x-view.x-shakeX)/view.z,(y-view.y-shakeY)/view.z]
 const distance = (a,b) => Math.hypot(a[0]-b[0],a[1]-b[1])
 const clamp = (v,lo,hi) => Math.max(lo,Math.min(hi,v))
 const mobile = () => width < 760 || height < 460
@@ -388,7 +389,8 @@ function syncBursts(next,previous,fresh){
         }
     }
 }
-let fissurePointer=null
+let aimPointer=null, bloomAim=null
+const bloomRadius=5*40/2, bloomRingWidth=3, bloomPopTime=280, bloomHideTime=120, bloomPopOvershoot=2
 function drawFissure(p,direction,length,scale){
     const half=board.sporeEffects.fissure.size*scale/2
     ctx.save()
@@ -483,7 +485,10 @@ function renderSheet(tab){
         if(columns===1 && tab!=="Sheet") grid.classList.add("entries")
         for(const [name,value,detail] of cells){
             const cell=node("div",null,"sheetCell")
-            cell.append(node("span",name))
+            const cost=tab==="Spells" && name.match(/\d+ SP$/)
+            const label=node("span",cost ? name.slice(0,cost.index) : name)
+            if(cost) label.append(node("span",cost[0],"spellCost"))
+            cell.append(label)
             if(detail) cell.append(node("small",detail))
             if(value){
                 const line=node("div")
@@ -539,13 +544,16 @@ function updateBar(state,id,value,max,fresh,label,fill){
     return state
 }
 function updateHealth(unit,fresh){
-    const {id,hp,max,spellPoints}=unit
+    const {id,hp,max}=unit
+    const points=unit.kiEnergy || unit.spellPoints
     $("health").hidden=false
     health=updateBar(health,id,hp,max,fresh,$("hp"),$("fill"))
-    $("profile").classList.toggle("hasPoints",!!spellPoints)
-    $("spellPoints").hidden=!spellPoints
-    if(spellPoints){
-        spellHealth=updateBar(spellHealth,id,spellPoints.value,spellPoints.max,fresh,$("spellValue"),$("spellFill"))
+    $("profile").classList.toggle("hasPoints",!!points)
+    $("spellPoints").hidden=!points
+    if(points){
+        $("spellPoints").setAttribute("aria-label",unit.kiEnergy?"Ki Energy":"Spell points")
+        $("spellFill").style.background=unit.kiEnergy?"#ffd724":""
+        spellHealth=updateBar(spellHealth,id,points.value,points.max,fresh,$("spellValue"),$("spellFill"))
     }else if(spellHealth){
         cancelAnimationFrame(spellHealth.frame)
         spellHealth=null
@@ -553,9 +561,12 @@ function updateHealth(unit,fresh){
 }
 const soundMasks=new WeakMap()
 let movementSounds=[]
+function soundAge(sound,time){
+    return sound.elapsed+(board.reaction==null?Math.max(0,time-sound.at)/1000:0)
+}
 function drawMovementSounds(time){
     for(const sound of movementSounds){
-        const age=sound.elapsed+(board.reaction==null?Math.max(0,time-sound.at)/1000:0)
+        const age=soundAge(sound,time)
         if(age>=sound.duration) continue
         if(board.reaction==null) redraw()
         const image=images.get(battlefieldPortrait(sound.id,sound.portrait))
@@ -579,6 +590,7 @@ function drawMovementSounds(time){
         ctx.restore()
     }
 }
+const mushroomHideTime=300, visiblePoses=new Map(), concealing=new Map()
 let hiddenTokens=new Set(), resultBlocked=false
 function visionSources(){
     return board.units.filter(u=>u.vision?.owner===playerUnit.id && (u.hp>0 || u===playerUnit))
@@ -590,7 +602,15 @@ function updateSight(){
         for(const id of hiddenTokens) if(!vision.hidden.includes(id)) hiddenTokens.delete(id)
     }
     const at=performance.now()
-    movementSounds=(board.sounds??[]).filter(s=>hiddenTokens.has(s.id) &&
+    for(const id of concealing.keys()){
+        if(!hiddenTokens.has(id) || !sources.some(u=>u.vision.mushrooms?.includes(id))) concealing.delete(id)
+    }
+    for(const id of hiddenTokens){
+        const pose=visiblePoses.get(id)
+        if(pose && sources.some(u=>u.vision.mushrooms?.includes(id))) concealing.set(id,{...pose,at})
+        visiblePoses.delete(id)
+    }
+    movementSounds=(board.sounds??[]).filter(s=>hiddenTokens.has(s.id) && board.units.some(u=>u.id===s.id && u.hp>0) &&
         sources.some(u=>s.listeners.includes(u.id))).map(s=>({...s,at}))
     resultBlocked=sources.length>0 && sources.every(u=>board.result?.blocked?.includes(u.id))
 }
@@ -610,10 +630,15 @@ function update(next,actor) {
     }
     if(mapChanged || ["palette","marks","colors"].some(key=>
         JSON.stringify(next[key])!==JSON.stringify(previous[key])) ||
-        (JSON.stringify(next.patches)!==JSON.stringify(previous.patches) && !onlyMyceliumGrew(previous,next))) groundLayer=null
+        (JSON.stringify(next.patches)!==JSON.stringify(previous.patches) && !onlyMyceliumGrew(previous,next) && !paintBloomChanges(previous,next))) groundLayer=null
     board=next
+    tremorAt=performance.now()
     playerUnit=actor
     syncHallucination(actor)
+    if(mapChanged){
+        visiblePoses.clear()
+        concealing.clear()
+    }
     updateSight()
     me=controlledUnit(board.reaction)??controlledUnit(fresh?null:selectedId)??playerUnit
     $("join").hidden=true
@@ -654,7 +679,7 @@ function update(next,actor) {
         closeMenu()
         for(const u of board.units){
             const old=previous.units.find(v=>v.id===u.id)
-            if(!old && (u.portrait==="tokens/spore minion.png" || (u.summoner!=null && u.portrait==="tokens/lyn (soldier).png"))){
+            if(!old && (u.id===next.tremor?.boss || u.portrait==="tokens/spore minion.png" || (u.summoner!=null && u.portrait==="tokens/lyn (soldier).png"))){
                 formAnimations.set(u.id,{start:performance.now(),radius:0,duration:soldierPopTime})
             }else if(old && (old.diameter!==u.diameter || old.portrait!==u.portrait)){
                 const start=performance.now()
@@ -679,7 +704,8 @@ function update(next,actor) {
         }
         if(previous.attack && !next.attack) animation=null
         if(moved && !swaps.some(s=>s.id===moved.id) && !next.grapples?.some(g=>g.id===moved.id && g.kind==="drag")){
-            animation={id:moved.id,from:pos(previous.units.find(v=>v.id===moved.id)),at:performance.now()}
+            const old=previous.units.find(v=>v.id===moved.id)
+            animation={id:moved.id,from:pos(old),fromCell:[old.x,old.y],at:performance.now()}
         }
         if(next.bump && !previous.bump) animation={...next.bump,at:performance.now()}
         if(next.attack && (!previous.attack || next.attack.started!==previous.attack.started)){
@@ -815,6 +841,42 @@ function hex(x,y,scale=1){
     path.closePath()
     return path
 }
+function bloomPreview([px,py]){
+    const q=(px-R)/step, r=(py-20)/40-q/2, s=-q-r
+    let x=Math.round(q), z=Math.round(r)
+    const y=Math.round(s)
+    const dx=Math.abs(x-q), dy=Math.abs(y-s), dz=Math.abs(z-r)
+    if(dx>dy && dx>dz) x=-y-z
+    else if(dy<=dz) z=-x-y
+    return center(x,z+Math.floor(x/2))
+}
+function drawBloomAim(time,position,range,scale){
+    const reach=range*scale
+    if(reach>0){
+        const width=Math.min(reach,bloomRingWidth)
+        circle(position,reach-width/2)
+        ctx.lineWidth=width
+        ctx.strokeStyle="#ffffffeb"
+        ctx.stroke()
+    }
+    const at=aimPointer && point(aimPointer)
+    const visible=!!at && distance(at,position)<=range && hitTest.isPointInPath(world,...at)
+    if(!bloomAim && !visible) return
+    const state=bloomAim??={visible:false,at:time,initial:0}
+    const duration=state.visible?bloomPopTime:bloomHideTime
+    let progress=Math.min(1,Math.max(0,(time-state.at)/duration))
+    const size=state.visible?state.initial+(1-state.initial)*easeOutBack(progress,bloomPopOvershoot):state.initial*(1-progress)
+    if(visible!==state.visible){
+        Object.assign(state,{visible,at:time,initial:size})
+        progress=0
+    }
+    if(visible) state.preview=bloomPreview(at)
+    if(progress<1) redraw()
+    if(size<=.01) return
+    circle(state.preview,bloomRadius*size)
+    ctx.fillStyle="#e74c3c6e"
+    ctx.fill()
+}
 function gridLineColor(){
     return board.palette ? "rgb("+board.palette.line.join(",")+")" : "#78788e"
 }
@@ -831,6 +893,7 @@ function onlyMyceliumGrew(previous,next){
     }
     return !known.size && JSON.stringify({...previous.patches,mycelium:null})===JSON.stringify({...next.patches,mycelium:null})
 }
+const terrainKinds=["deep_forest","flowerbed","mycelium","mushroom_forest_grass","withered_grass"]
 const growth=new Map()
 function syncGrowth(next,previous,fresh){
     const now=performance.now()
@@ -841,8 +904,18 @@ function syncGrowth(next,previous,fresh){
     for(const event of next.growth??[]){
         const key=event.kind+event.cell
         if(!fresh && previous.growth?.some(old=>old.kind+old.cell===key && old.started===event.started)) continue
+        if(terrainKinds.includes(event.kind)){
+            for(const kind of terrainKinds) growth.delete(kind+event.cell)
+        }
         const at=next.reaction!=null?reactionStart:now
-        growth.set(key,{...event,at:at-event.elapsed*1000,scale:0})
+        const animation={...event,at:at-event.elapsed*1000,scale:event.startScale??0}
+        if(event.fadingProp){
+            growth.delete("canopy"+event.cell)
+            const old=treeFades.find(tree=>tree.key===event.fadingProp[0]+":"+event.cell)
+            animation.opacity=old?.alpha??1
+            animation.sprite=old?.paint
+        }
+        growth.set(key,animation)
     }
 }
 function updateGrowth(time){
@@ -850,9 +923,9 @@ function updateGrowth(time){
         const progress=(time-event.at)/(event.duration*1000)
         if(progress>=1){
             growth.delete(key)
-            if(event.kind==="mycelium" && groundLayer){
+            if(terrainKinds.includes(event.kind) && groundLayer){
                 const ground=groundLayer.getContext("2d")
-                paintMycelium(ground,event.cell,1)
+                paintGrowingTile(ground,event.cell,1,event.kind)
                 for(const [cell,kind] of board.marks??[]){
                     if(cell[0]!==event.cell[0] || cell[1]!==event.cell[1]) continue
                     const [r,g,b,a]=board.colors[kind]
@@ -861,7 +934,8 @@ function updateGrowth(time){
                 }
             }
         }else{
-            event.scale=easeOutBack(progress,event.overshoot)
+            const start=event.startScale??0
+            event.scale=event.fadingProp?1-Math.max(0,progress):start+(1-start)*easeOutBack(progress,event.overshoot)
             if(board.reaction==null) redraw()
         }
     }
@@ -879,8 +953,8 @@ function myceliumTexture(image,size){
     myceliumTextures.set(image,texture)
     return texture
 }
-function paintMycelium(ctx,cell,scale){
-    const tile=board.patches?.mycelium
+function paintGrowingTile(ctx,cell,scale,kind){
+    const tile=board.patches?.[kind]
     if(!tile) return
     const image=images.get(tile.image)
     const path=hex(...cell,scale)
@@ -894,12 +968,68 @@ function paintMycelium(ctx,cell,scale){
         const [x,y]=center(...cell), size=40*tile.image_scale
         const width=size*scale
         ctx.clip(hex(...cell,scale*39/40))
-        ctx.globalAlpha=Math.round(255*tile.image_opacity)/255
+        ctx.globalAlpha=Math.round(255*(tile.image_opacity??1))/255
         ctx.drawImage(myceliumTexture(image,size),x-width/2,y-width/2,width,width)
     }
     ctx.restore()
 }
 let baseTiles=[], groundLayer=null
+function paintGroundPatch(ctx,patch){
+    const image=images.get(patch.image)
+    const size=40*(patch.image_scale??1)
+    ctx.fillStyle="rgb("+patch.fill.join(",")+")"
+    ctx.strokeStyle="rgb("+patch.line.join(",")+")"
+    const path=new Path2D()
+    const cells=patch.cells
+    for(const cell of cells) path.addPath(hex(...cell))
+    ctx.fill(path)
+    if(image?.naturalWidth){
+        ctx.save()
+        ctx.clip(path)
+        for(const cell of cells){
+            const [x,y]=center(...cell)
+            ctx.drawImage(image,x-size/2,y-size/2,size,size)
+        }
+        if(patch.image_opacity<1){
+            ctx.globalAlpha=1-patch.image_opacity
+            ctx.fill(path)
+        }
+        ctx.restore()
+    }
+    ctx.stroke(path)
+}
+function paintBloomChanges(previous,next){
+    if(!groundLayer) return false
+    const changes=[]
+    const covered=new Set()
+    const removed=new Set()
+    const kinds=new Set([...Object.keys(previous.patches??{}),...Object.keys(next.patches??{})])
+    for(const kind of kinds){
+        const before=previous.patches?.[kind], after=next.patches?.[kind]
+        if(!terrainKinds.includes(kind)){
+            if(JSON.stringify(before)!==JSON.stringify(after)) return false
+            continue
+        }
+        const known=new Set((before?.cells??[]).map(String))
+        const cells=[]
+        for(const cell of after?.cells??[]){
+            covered.add(String(cell))
+            if(!known.delete(String(cell))) cells.push(cell)
+        }
+        for(const key of known) removed.add(key)
+        if(cells.length) changes.push({...after,cells})
+    }
+    for(const key of removed) if(!covered.has(key)) return false
+    const changed=new Set(changes.flatMap(patch=>patch.cells.map(String)))
+    if(next.marks?.some(([cell])=>changed.has(String(cell)))) return false
+    const ctx=groundLayer.getContext("2d")
+    const animating=new Set((next.growth??[]).filter(e=>terrainKinds.includes(e.kind)).map(e=>String(e.cell)))
+    for(const patch of changes){
+        const cells=patch.cells.filter(cell=>!animating.has(String(cell)))
+        if(cells.length) paintGroundPatch(ctx,{...patch,cells})
+    }
+    return true
+}
 function buildGroundLayer(){
     const layer=mapLayer()
     const ctx=layer.getContext("2d")
@@ -913,32 +1043,19 @@ function buildGroundLayer(){
     for(const patch of patches){
         if(patch===board.patches?.mycelium){
             for(const cell of patch.cells){
-                if(!growth.has("mycelium"+cell)) paintMycelium(ctx,cell,1)
+                if(!growth.has("mycelium"+cell)) paintGrowingTile(ctx,cell,1,"mycelium")
             }
             continue
         }
-        const image=images.get(patch.image)
-        const size=40*(patch.image_scale??1)
-        ctx.fillStyle="rgb("+patch.fill.join(",")+")"
-        ctx.strokeStyle="rgb("+patch.line.join(",")+")"
-        const path=new Path2D()
-        const cells=patch.cells
-        for(const cell of cells) path.addPath(hex(...cell))
-        ctx.fill(path)
-        if(image?.naturalWidth){
-            ctx.save()
-            ctx.clip(path)
-            for(const cell of cells){
-                const [x,y]=center(...cell)
-                ctx.drawImage(image,x-size/2,y-size/2,size,size)
+        const kind=growth.size && terrainKinds.find(key=>patch===board.patches?.[key])
+        if(kind){
+            const cells=patch.cells.filter(cell=>!growth.has(kind+cell))
+            if(kind==="flowerbed"){
+                const grass=patch.cells.filter(cell=>growth.has(kind+cell) && !growth.get(kind+cell).doubleBloom)
+                if(grass.length) paintGroundPatch(ctx,{...patch,image:null,cells:grass})
             }
-            if(patch.image_opacity<1){
-                ctx.globalAlpha=1-patch.image_opacity
-                ctx.fill(path)
-            }
-            ctx.restore()
-        }
-        ctx.stroke(path)
+            if(cells.length) paintGroundPatch(ctx,{...patch,cells})
+        }else paintGroundPatch(ctx,patch)
     }
     for(const [cell,kind] of board.marks??[]){
         const [r,g,b,a]=board.colors[kind]
@@ -1016,18 +1133,26 @@ function buildTreeLayer(state=board,layer=null){
     const previous=new Map(treeFades.map(tree=>[tree.key,tree]))
     treeFades=state.scenery.map(([key,col,row,angle,diameter])=>{
         const [x,y]=center(col,row)
-        const pad=Math.ceil(diameter/Math.SQRT2)+1
-        const marker=trunks.has(col+","+row)?hex(col,row):null
+        const initial=growth.get("canopy"+[col,row])?.startScale??1
+        const pad=Math.ceil(diameter*Math.max(initial,1)/Math.SQRT2)+1
+        const marker=trunks.has(col+","+row) && key!=="battlemap/mushroom.png"?hex(col,row):null
+        if(marker && diameter===7*40){
+            for(const cell of state.treeCenters){
+                const d=distance(center(...cell),[x,y])
+                if(d>0 && d<=40.01) marker.addPath(hex(...cell))
+            }
+        }
         const id=key+":"+col+","+row
         const old=previous.get(id)
         if(layer && old) return old
         return {key:id,x,y,pad,diameter,angle,marker,sprite:images.get(key),alpha:null,
             growthKey:key==="battlemap/mushroom.png"?"mushroom"+[col,row]:null,
+            canopyKey:marker?"canopy"+[col,row]:null,
             origin:old?.origin??1,target:old?.target??1,start:old?.start??0}
     })
     treeCoverage=null
     layer??=mapLayer()
-    if(state.units?.some(u=>u.hoverTime) && treeFades.some(tree=>tree.growthKey)) layer.mushrooms??=mapLayer()
+    if(treeFades.some(tree=>tree.growthKey)) layer.mushrooms??=mapLayer()
     return layer
 }
 function treeOpacity(tree,time){
@@ -1066,11 +1191,15 @@ function updatePropTint(tree,tint,time){
     return true
 }
 function updateTrees(tokens,time){
+    if(movementSounds.length){
+        const heard=movementSounds.filter(s=>soundAge(s,time)<s.duration)
+        if(heard.length) tokens=tokens.concat(heard.map(s=>[...s.point,s.diameter/2]))
+    }
     const tints=playerUnit?.propTints
     if(treeCoverage && treeTints===tints && !growth.size && tokens.length===treeCoverage.length &&
        tokens.every(([x,y,r],i)=>{
            const old=treeCoverage[i]
-           return old[0]===x && old[1]===y && old[2]===r && old[3]===board.units[i].hoverTime
+           return old[0]===x && old[1]===y && old[2]===r && old[3]===board.units[i]?.aboveMushrooms
        })) return
     const dirty=[]
     let moving=!!growth.size
@@ -1083,7 +1212,7 @@ function updateTrees(tokens,time){
             redraw()
         }
         const covered=tokens.some(([x,y,r],i)=>{
-            if(!r || (tree.growthKey && board.units[i].hoverTime)) return false
+            if(!r || (tree.growthKey && (!board.units[i] || board.units[i].aboveMushrooms))) return false
             const dx=tree.x-x, dy=tree.y-y, reach=tree.diameter/2+r-.01
             return dx*dx+dy*dy<reach*reach
         })
@@ -1094,7 +1223,7 @@ function updateTrees(tokens,time){
             tree.start=time
         }
         const alpha=treeOpacity(tree,time)
-        const scale=growth.get(tree.growthKey)?.scale??1
+        const scale=growth.get(tree.growthKey??tree.canopyKey)?.scale??1
         if(blending || previous!==tree.paint || alpha!==tree.alpha || scale!==tree.scale){
             tree.scale=scale
             tree.alpha=alpha
@@ -1105,7 +1234,7 @@ function updateTrees(tokens,time){
             redraw()
         }
     }
-    treeCoverage=moving?null:tokens.map((bounds,i)=>[...bounds,board.units[i].hoverTime])
+    treeCoverage=moving?null:tokens.map((bounds,i)=>[...bounds,board.units[i]?.aboveMushrooms])
     if(!dirty.length) return
     if(treeLayer.mushrooms){
         paintTrees(treeLayer.mushrooms,dirty.filter(tree=>tree.growthKey),true)
@@ -1171,9 +1300,10 @@ function drawTokenInfo(u,p,radius,time,hit,selected){
     const [x,y]=screen(p)
     radius*=view.z
     if(x< -radius || x>width+radius || y< -radius || y>height+radius) return
-    const barHeight=u.spellPoints?9:18
-    const border=u.spellPoints?1:2, inner=72-2*border
-    const extra=u.spellPoints?barHeight+2:0
+    const points=u.kiEnergy || u.spellPoints
+    const barHeight=points?9:18
+    const border=points?1:2, inner=72-2*border
+    const extra=points?barHeight+2:0
     const below=u.y===0 || y-radius<(barHeight+4+extra)*zoom
     const offset=4+barHeight/2
     const barY=below ? y+radius+offset*scale : y-radius-(offset+extra)*scale
@@ -1188,9 +1318,9 @@ function drawTokenInfo(u,p,radius,time,hit,selected){
     const caption=u.hiddenHp?label:Math.round(hp)+"/"+u.max+(Math.round(temp)?" ("+Math.round(temp)+")":"")
     ctx.save()
     const bars=[[barY,caption,color,ratio,Math.min(1,temp/u.max)]]
-    if(u.spellPoints){
-        const sp=u.id===me?.id && spellHealth ? spellHealth.value : u.spellPoints.value
-        bars.push([barY+extra*scale,Math.round(sp)+"/"+u.spellPoints.max,"#3489f5",sp/u.spellPoints.max,0])
+    if(points){
+        const sp=u.id===me?.id && spellHealth ? spellHealth.value : points.value
+        bars.push([barY+extra*scale,Math.round(sp)+"/"+points.max,u.kiEnergy?"#ffd724":"#3489f5",sp/points.max,0])
     }
     ctx.setTransform(dpr*scale,0,0,dpr*scale,barX*dpr,barY*dpr)
     for(const [center,,tint,fraction,overlay] of bars){
@@ -1209,7 +1339,7 @@ function drawTokenInfo(u,p,radius,time,hit,selected){
         ctx.fillStyle="#fff"
         ctx.lineWidth=2
         ctx.lineJoin="round"
-        const captions=bars.map(([center,text])=>[text,u.spellPoints?9:13,barX,center,60])
+        const captions=bars.map(([center,text])=>[text,points?9:13,barX,center,60])
         captions.push([u.name,15,x,nameY,144])
         for(const [caption,size,cx,cy,limit] of captions){
             ctx.font=size+"px system-ui"
@@ -1458,6 +1588,7 @@ function drawUnitToken(u,p,portrait,radius,time,elapsed){
     }
     const image=images.get(portrait)
     const squish=proneScale(u,time)
+    visiblePoses.set(u.id,{p,portrait,radius,squish,alpha:ctx.globalAlpha})
     ctx.save()
     ctx.translate(...p)
     if(animation?.id===u.id && animation.key==="spinning_axe"){
@@ -1492,6 +1623,20 @@ function drawUnitToken(u,p,portrait,radius,time,elapsed){
     ctx.restore()
     ctx.globalAlpha=1
 }
+function updateTremor(time){
+    shakeX=shakeY=0
+    const t=board.tremor
+    if(!t) return
+    const delta=board.reaction!=null?0:Math.max(0,time-tremorAt)/1000
+    const age=t.elapsed+delta
+    const fade=t.fading==null?0:(t.fading+delta)/t.fade
+    if(fade>=1) return
+    const strength=t.amplitude*Math.min(1,age/t.rise)*(1-fade*fade*(3-2*fade))
+    const phase=2*Math.PI*age
+    shakeX=strength*(.7*Math.sin(11*phase)+.3*Math.sin(17.3*phase))
+    shakeY=strength*(.8*Math.sin(14.7*phase)+.2*Math.sin(8*phase))
+    if(board.reaction==null) redraw()
+}
 function draw(time){
     frame=0
     if(floatersDirty){
@@ -1504,13 +1649,20 @@ function draw(time){
         ctx.fillStyle="black"
         ctx.fillRect(0,0,width,height)
     }else ctx.clearRect(0,0,width,height)
-    ctx.translate(view.x,view.y)
+    updateTremor(time)
+    ctx.translate(view.x+shakeX,view.y+shakeY)
     ctx.scale(view.z,view.z)
     if(growth.size) updateGrowth(board.reaction!=null?reactionStart:time)
     if(!groundLayer) groundLayer=buildGroundLayer()
     ctx.drawImage(groundLayer,0,0,groundLayer.width/treeResolution,groundLayer.height/treeResolution)
-    for(const {kind,cell,scale} of growth.values()){
-        if(kind==="mycelium" && scale>0) paintMycelium(ctx,cell,scale)
+    for(const {kind,cell,scale,decayFrom} of growth.values()){
+        if(!terrainKinds.includes(kind)) continue
+        if(decayFrom==="mushroom" && scale<1){
+            const image=images.get("battlemap/mushroom.png")
+            const [x,y]=center(...cell)
+            if(image?.naturalWidth) ctx.drawImage(image,x-20,y-20,40,40)
+        }
+        if(scale>0) paintGrowingTile(ctx,cell,scale,kind)
     }
     ctx.lineWidth=1
     const attack=aimOption()
@@ -1525,10 +1677,10 @@ function draw(time){
                 ctx.fill()
             }
         }
-    }else if(target==="fissure" && fissurePointer && attack){
+    }else if(target==="fissure" && aimPointer && attack){
         const progress=(time-aimStarted)/overlayDuration
         if(progress<1) redraw()
-        const p=pos(me), at=point(fissurePointer)
+        const p=pos(me), at=point(aimPointer)
         drawFissure(p,[at[0]-p[0],at[1]-p[1]],attack.bands[0][1],easeOutBack(progress,overlayOvershoot))
     }else if(attack?.bands?.length){
         ctx.save()
@@ -1537,7 +1689,8 @@ function draw(time){
         const scale=easeOutBack(progress,overlayOvershoot)
         if(progress<1) redraw()
         const [x,y]=pos(me)
-        for(const [lo,hi,kind] of attack.bands){
+        if(["bloom","decay"].includes(aimedAbility())) drawBloomAim(time,[x,y],attack.bands[0][1],scale)
+        else for(const [lo,hi,kind] of attack.bands){
             circle([x,y],hi*scale)
             if(lo) {ctx.moveTo(x+lo*scale,y);ctx.arc(x,y,lo*scale,0,2*Math.PI)}
             ctx.fillStyle=kind?"#9b2d2396":"#e74c3ca5"
@@ -1545,22 +1698,49 @@ function draw(time){
         }
         ctx.restore()
     }
+    const giganticCells=new Set()
+    for(const u of board.units){
+        if(u.hp && u.gigantic && !hiddenTokens.has(u.id)){
+            for(const cell of u.cells) giganticCells.add(cell.join(","))
+        }
+    }
+    let foregroundMarkers
     if(target==="move"){
-        ctx.fillStyle=me.moveUsesKi?"#ffd700be":"#2ecc71be"
         const cells=me.moveCells ? me.moveCells.flat() : me.moves
         const markers=new Path2D()
-        for(const cell of cells) markers.addPath(hex(...cell,.8))
+        for(const cell of cells){
+            const layer=giganticCells.has(cell.join(",")) ? (foregroundMarkers??=new Path2D()) : markers
+            layer.addPath(hex(...cell,.8))
+        }
+        ctx.fillStyle=me.moveUsesKi?"#ffd700be":"#2ecc71be"
         ctx.fill(markers)
     }
     const elapsed=board.attack?.pausedAt??(animation?((board.reaction!=null?reactionStart:time)-animation.at)/1000:0)
     const tokenBounds=[]
+    const gigantic=[]
     const hovering=[]
+    const biters=[]
     const burstEffects=[]
     const labels=[]
     const hitTime=board.reaction!=null?reactionStart:time
     for(const u of board.units){
         let p=pos(u)
+        let leavingGiant=false
         if(hiddenTokens.has(u.id)){
+            const pose=concealing.get(u.id)
+            if(pose){
+                const progress=clamp((time-pose.at)/mushroomHideTime,0,1)
+                if(progress>=1) concealing.delete(u.id)
+                else{
+                    const image=images.get(pose.portrait)
+                    const [x,y]=pose.p, r=pose.radius, h=r*pose.squish
+                    ctx.save()
+                    ctx.globalAlpha=pose.alpha*(1-progress)
+                    if(image?.naturalWidth) ctx.drawImage(image,x-r,y-h,2*r,2*h)
+                    ctx.restore()
+                    redraw()
+                }
+            }
             tokenBounds.push([...p,0])
             continue
         }
@@ -1573,6 +1753,7 @@ function draw(time){
                 p=p.map((v,i)=>v+(a.destination[i]-v)*reach)
                 redraw()
             } else if(a.from && elapsed<(u.hoverTime??.3)) {
+                leavingGiant=giganticCells.has(a.fromCell.join(","))
                 const t=clamp(elapsed/(u.hoverTime??.3),0,1)
                 const reach=u.hoverTime?t*t*(3-2*t):1-(1-t)**2
                 p=p.map((v,i)=>a.from[i]+(v-a.from[i])*reach)
@@ -1655,7 +1836,9 @@ function draw(time){
             const frame=Math.floor(Math.max(0,hitTime-event.at)*spec.fps/1000)
             if(frame<spec.frames) burstEffects.push([{...spec,size:Math.round(u.diameter*spec.scale)},frame,p])
         }
-        if(u.hoverTime) hovering.push([u,p,portrait,radius])
+        if(u.biteLayer!=null) biters.push([u,p,portrait,radius])
+        else if(u.hp && u.gigantic) gigantic.push([u,p,portrait,radius])
+        else if(u.aboveMushrooms || leavingGiant || giganticCells.has(u.x+","+u.y)) hovering.push([u,p,portrait,radius])
         else drawUnitToken(u,p,portrait,radius,time,elapsed)
         const selected=u.id===selectedId && !menu && u.hp>0
         if(selected || hit) labels.push([u,p,radius,hit?hitTime:time,hit,selected])
@@ -1663,12 +1846,21 @@ function draw(time){
     if(board.scenery?.length){
         treeLayer ??= buildTreeLayer()
         if(treeLayer){
-            updateTrees(tokenBounds,time)
+            const living=tokenBounds.map((bounds,i)=>board.units[i].hp>0?bounds:[0,0,0])
+            updateTrees(living,time)
             const low=treeLayer.mushrooms
             if(low) ctx.drawImage(low,0,0,low.width/treeResolution,low.height/treeResolution)
         }
     }
+    gigantic.sort(([a],[b])=>b.diameter-a.diameter)
+    for(const token of gigantic) drawUnitToken(...token,time,elapsed)
+    if(foregroundMarkers){
+        ctx.fillStyle=me.moveUsesKi?"#ffd700be":"#2ecc71be"
+        ctx.fill(foregroundMarkers)
+    }
     for(const token of hovering) drawUnitToken(...token,time,elapsed)
+    biters.sort(([a],[b])=>b.biteLayer-a.biteLayer)
+    for(const token of biters) drawUnitToken(...token,time,elapsed)
     if(sporeClouds.length){
         sporeClouds=sporeClouds.filter(cloud=>{
             const spores=board.sporeEffects?.[cloud.kind]
@@ -1681,6 +1873,18 @@ function draw(time){
     }
     for(const effect of burstEffects) drawVfxFrame(...effect)
     if(treeLayer) ctx.drawImage(treeLayer,0,0,treeLayer.width/treeResolution,treeLayer.height/treeResolution)
+    for(const event of growth.values()){
+        if(!event.fadingProp) continue
+        const [key,col,row,angle,diameter]=event.fadingProp
+        const sprite=event.sprite??images.get(key)
+        if(!sprite) continue
+        ctx.save()
+        ctx.translate(...center(col,row))
+        ctx.rotate(angle*Math.PI/180)
+        ctx.globalAlpha=event.opacity*event.scale
+        ctx.drawImage(sprite,-diameter/2,-diameter/2,diameter,diameter)
+        ctx.restore()
+    }
     drawMovementSounds(time)
     drawWhips(elapsed,tokenBounds)
     aimPoints.forEach((point,i)=>{
@@ -1789,7 +1993,8 @@ function wheel(which){
     const powers=me.powers??[]
     const group=name=>powers.filter(p=>p.menu===name).map(p=>[p.name,()=>p.aim?aim(p.key):send("power",{key:p.key}),p.enabled!==false])
     const buttons={
-        utility:group("utility"),spells:group("spells"),prepare:group("prepare"),haste:group("haste"),reaction:group("reaction"),
+        utility:group("utility"),spells:group("spells"),prepare:[],prepare_attacks:group("prepare_attacks"),prepare_ddd:group("prepare_ddd"),prepare_spells:group("prepare_spells"),
+        haste:group("haste"),reaction:group("reaction"),
         main:[["Action",()=>wheel("actions"),action],["Bonus Action",()=>wheel("bonus"),turn && (me.bonuses.length>0 || powers.some(p=>p.menu==="bonus"))],["Move",()=>aim("move"),!!me.moves.length,"("+me.speed+"ft)"],[me.prone?"Stand Up":"Prone",()=>send("prone"),me.canProne,null,me.prone]],
         actions:[["Attack",()=>wheel("attacks"),action && (me.attacks.some(a=>a.ready!==false) || powers.some(p=>p.menu==="attacks"))],["General Utility",()=>wheel("ddd"),action && me.other!==false]],
         attacks:me.attacks.map(a=>[a.name,()=>a.instant?send("attack",{key:a.key,x:me.center[0],y:me.center[1]}):aim(a.key),action && a.ready!==false,a.counter]),
@@ -1798,10 +2003,11 @@ function wheel(which){
     }[menu]
     if(menu==="main" && me.summoner==null) buttons.push(["End Turn",()=>send("end"),turn])
     if(menu==="actions" || menu==="attacks" || menu==="bonus") buttons.push(...group(menu))
-    for(const [key,label,where] of [["utility","Special","main"],["haste","Haste","main"],["spells","Spells","actions"],["prepare","Prepare","actions"]]){
-        if(menu===where && powers.some(p=>p.menu===key)) buttons.push([label,()=>wheel(key),true])
+    for(const [key,label,where] of [["utility","Special","main"],["haste","Haste","main"],["spells","Spells","actions"],["prepare","Prepare","actions"],
+        ["prepare_attacks","Attacks","prepare"],["prepare_ddd","General Utility","prepare"],["prepare_spells","Spells","prepare"]]){
+        if(menu===where && powers.some(p=>p.menu===key || (key==="prepare" && p.menu.startsWith("prepare_")))) buttons.push([label,()=>wheel(key),true])
     }
-    const parent={attacks:"actions",ddd:"actions",actions:"main",bonus:"main",spells:"actions",prepare:"actions",utility:"main",haste:"main"}[menu]
+    const parent={attacks:"actions",ddd:"actions",actions:"main",bonus:"main",spells:"actions",prepare:"actions",prepare_attacks:"prepare",prepare_ddd:"prepare",prepare_spells:"prepare",utility:"main",haste:"main"}[menu]
     if(parent) buttons.unshift(["Cancel",()=>wheel(parent),true])
     for(const [label,handler,on,sub,active] of buttons){
         const b=node("button",null,"sector")
@@ -1824,7 +2030,8 @@ function wheel(which){
 }
 function aim(key){
     closeMenu()
-    fissurePointer=null
+    aimPointer=null
+    bloomAim=null
     target=key
     const option=aimOption()
     if(option && option.menu!=="reaction" && !board.redirect){
@@ -1834,6 +2041,9 @@ function aim(key){
     aimStarted=performance.now()
     canvas.style.cursor="crosshair"
     redraw()
+}
+function aimedAbility(){
+    return target==="use_prepared"?me?.prepared:target
 }
 function aimOption(){
     if(!me) return null
@@ -1851,7 +2061,7 @@ function tap(p){
     input.blur()
     const at=point(p)
     const own=me.moveCells && me.cells.some(c=>hitTest.isPointInPath(hex(...c),...at))
-    if((own || distance(at,pos(me))<=(target?20:Math.max(20,15/view.z))) && !["arcane_touch","geyser","whirlpool","erupt","flood","replenish"].includes(target)){
+    if((own || distance(at,pos(me))<=(target?20:Math.max(20,15/view.z))) && !["bloom","decay","arcane_touch","geyser","whirlpool","erupt","flood","replenish"].includes(aimedAbility())){
         if(menu || target) cancelAim()
         else if(selectedId===me.id) wheel("main")
         else if(me.hp>0) selectToken(me.id)
@@ -1898,14 +2108,18 @@ function measure(){
 canvas.onpointerdown=e=>{
     if(!world || pointers.size>=2) return
     input.blur()
+    if(["bloom","decay"].includes(aimedAbility())){
+        aimPointer=xy(e)
+        redraw()
+    }
     canvas.setPointerCapture(e.pointerId)
     pointers.set(e.pointerId,xy(e))
     if(pointers.size===2){pinch=measure();pan=null}
     else pan={start:xy(e),moved:false}
 }
 canvas.onpointermove=e=>{
-    if(target==="fissure"){
-        fissurePointer=xy(e)
+    if(target==="fissure" || ["bloom","decay"].includes(aimedAbility())){
+        aimPointer=xy(e)
         redraw()
     }
     if(!pointers.has(e.pointerId)) return
