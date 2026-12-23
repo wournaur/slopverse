@@ -61,7 +61,7 @@ function showActor(fresh){
     $("name").textContent=me.name
     updateHealth(me,fresh)
     $("profile").disabled=!me.sheet
-    if(fresh || !me.sheet) $("sheet").close()
+    if(fresh || !me.sheet) setSheetOpen(false)
     if($("sheet").open) renderSheet(sheetTab)
     avatar($("portrait"),me.portrait)
 }
@@ -149,7 +149,7 @@ function battlefieldPortrait(id,portrait){
 }
 function leaveBoard(){
     syncHallucination(null)
-    $("sheet").close()
+    setSheetOpen(false)
     playerUnit=me=board=pending=choosing=null
     input.value=""
     $("profile").disabled=true
@@ -260,7 +260,7 @@ function send(kind, args={}) {
     const chat=kind==="chat" || kind==="ooc"
     const text = JSON.stringify({kind,...args,actor:chat?playerUnit?.id:me.id,playerName:playerUnit?undefined:playerName,ticket,client,nonce,session:board.session,revision:board.revision})
     if(new TextEncoder().encode(text).length > 2000) return notice("Message too long for this table.")
-    pending = {nonce,chat,at:Date.now(),kind:args.key==="dash"?"dash":kind}
+    pending = {nonce,chat,actor:me?.id,at:Date.now(),kind:args.key==="dash"?"dash":kind}
     socket.send(text)
     if(!pending.chat) closeMenu()
     status(true)
@@ -504,24 +504,39 @@ function renderSheet(tab){
     }
     body.scrollTop=y
 }
+function setSheetOpen(open){
+    if(panel.open===open) return
+    const log=$("messages")
+    const top=log.scrollTop
+    const atBottom=log.scrollHeight-log.clientHeight-top<=1
+    const offset=line=>line.offsetTop-log.firstElementChild.offsetTop
+    const anchor=atBottom?null:Array.from(log.children).find(line=>offset(line)+line.offsetHeight>top)
+    const inset=anchor?top-offset(anchor):0
+    if(open){
+        panel.append(chatPanel)
+        panel.showModal()
+    }else{
+        panel.close()
+        chatHome.append(chatPanel)
+    }
+    log.scrollTop=anchor?offset(anchor)+inset:log.scrollHeight
+}
 $("profile").onclick=()=>{
     if(!me?.sheet || panel.open) return
     closeMenu()
     sheetTab=null
     renderSheet("Sheet")
-    panel.append(chatPanel)
-    panel.showModal()
+    setSheetOpen(true)
     sheetPane.animate([{transform:"translateX(100%)"},{transform:"translateX(0)"}],{duration:450,easing:"cubic-bezier(.22,1.35,.42,1)"})
 }
 function dismissSheet(){
     if(!panel.open || sheetPane.getAnimations().some(a=>a.id==="closing")) return
     const motion=sheetPane.animate([{transform:getComputedStyle(sheetPane).transform},{transform:"translateX(100%)"}],{id:"closing",duration:450,easing:"cubic-bezier(.58,0,.78,-.35)"})
-    motion.onfinish=()=>panel.close()
+    motion.onfinish=()=>setSheetOpen(false)
 }
 $("dismiss").onclick=dismissSheet
 panel.oncancel=e=>{e.preventDefault();dismissSheet()}
 panel.onclick=e=>{if(e.target===panel) dismissSheet()}
-panel.onclose=()=>{if(!panel.open) chatHome.append(chatPanel)}
 const healthDuration=1000, healthOvershoot=1.7
 let health, spellHealth
 function updateBar(state,id,value,max,fresh,label,fill){
@@ -643,6 +658,7 @@ function update(next,actor) {
         concealing.clear()
     }
     updateSight()
+    const previousActor=me
     me=controlledUnit(board.reaction)??controlledUnit(fresh?null:selectedId)??playerUnit
     $("join").hidden=true
     if(fresh){
@@ -666,7 +682,7 @@ function update(next,actor) {
         }
     }
     if(mapChanged) {
-        resumeMove=false
+        resumeMove=null
         selectToken(null)
         if(fresh){
             chatCount=-1
@@ -679,7 +695,10 @@ function update(next,actor) {
         fit()
         closeMenu()
     } else if(previous.revision!==board.revision) {
-        closeMenu()
+        const sameActor=me?.hp>0 && me.id===previousActor?.id && !hiddenTokens.has(me.id) &&
+            board.reaction==null && previous.reaction==null && board.turn===previous.turn && board.round===previous.round
+        if(sameActor && menu==="main" && !pending) wheel("main")
+        else if(!sameActor || target!=="move" || !me.moves.length) closeMenu()
         for(const u of board.units){
             const old=previous.units.find(v=>v.id===u.id)
             if(!old && (u.id===next.tremor?.boss || u.portrait==="tokens/spore minion.png" || (u.summoner!=null && u.portrait==="tokens/lyn (soldier).png"))){
@@ -722,12 +741,12 @@ function update(next,actor) {
         if(!reply[1]) notice("Action declined. Check your turn and range.")
         else if(pending.chat) input.value=""
         else if(pending.kind==="prone" && !board.busy) reopen=true
-        else if(pending.kind==="move" || pending.kind==="dash") resumeMove=true
+        if(pending.kind==="move" || (reply[1] && pending.kind==="dash")) resumeMove=pending.actor
         pending=null
     }
-    if(me && !board.busy && resumeMove) {
-        resumeMove=false
-        if(me.moves.length) aim("move")
+    if(resumeMove!=null && !board.busy) {
+        if(me?.id===resumeMove && me.hp>0 && me.moves.length) aim("move")
+        resumeMove=null
     }
     status(true)
     if(board.reaction!=null && (fresh || previous.reaction!==board.reaction ||
@@ -1528,7 +1547,7 @@ function drawActionFloater(ctx,time,bounds,f,level){
     }
     ctx.restore()
 }
-let resumeMove=false, frame=0, floatersDirty=false
+let resumeMove=null, frame=0, floatersDirty=false
 function redraw(){
     if(!frame) frame=requestAnimationFrame(draw)
 }
@@ -1981,7 +2000,7 @@ function positionWheel(hovered=null){
     }
 }
 function wheel(which){
-    if(!live || !me || (board.busy && which!=="reaction") || pending || !me.hp) return
+    if(!live || !me || pending || !me.hp) return
     canvas.style.cursor="grab"
     selectToken(me.id)
     menu=which
@@ -2013,7 +2032,7 @@ function wheel(which){
     for(const [label,handler,on,sub,active] of buttons){
         const b=node("button",null,"sector")
         if(active) b.classList.add("active")
-        b.disabled=!on
+        b.disabled=!on || (board.busy && which!=="reaction")
         b.onclick=handler
         b.onpointerenter=e=>{
             if(e.pointerType==="mouse" && on) positionWheel(b)
