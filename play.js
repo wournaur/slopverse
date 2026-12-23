@@ -661,7 +661,7 @@ function update(next,actor) {
     const previousActor=me
     me=controlledUnit(board.reaction)??controlledUnit(fresh?null:selectedId)??playerUnit
     $("join").hidden=true
-    if(fresh){
+    if(mapChanged){
         actionFloaters.length=0
         resultFloater=activeVfx=null
         for(const spec of Object.values(next.sporeEffects??{})){
@@ -669,15 +669,15 @@ function update(next,actor) {
             if(image?.naturalWidth) tintedSheet(image,spec)
         }
     }
-    if(next.vfx && (fresh || next.vfx.started!==previous.vfx?.started)){
+    if(next.vfx && (mapChanged || next.vfx.started!==previous.vfx?.started)){
         activeVfx={fps:14,size:80,columns:next.vfx.frames??1,rows:1,start:0,frames:1,...next.vfx,at:performance.now()}
     }
-    if(next.result && (fresh || next.result.started!==previous.result?.started)){
+    if(next.result && (mapChanged || next.result.started!==previous.result?.started)){
         resultFloater={...next.result,at:performance.now()}
     }
     const announcements=state=>state.indicators??(state.indicator?[state.indicator]:[])
     for(const event of announcements(next)){
-        if(fresh || !announcements(previous).some(old=>old.id===event.id && old.started===event.started && old.label===event.label)){
+        if(mapChanged || !announcements(previous).some(old=>old.id===event.id && old.started===event.started && old.label===event.label)){
             announceAction(event)
         }
     }
@@ -762,11 +762,11 @@ function update(next,actor) {
             form.paused=null
         }
     }
-    syncBursts(next,previous,fresh)
-    syncSpores(next,previous,fresh)
-    syncGrowth(next,previous,fresh)
-    syncGrapples(next,previous,fresh)
-    updateHits(next,previous,fresh)
+    syncBursts(next,previous,mapChanged)
+    syncSpores(next,previous,mapChanged)
+    syncGrowth(next,previous,mapChanged)
+    syncGrapples(next,previous,mapChanged)
+    updateHits(next,previous,mapChanged)
     if(me && board.reaction===me.id){
         if(board.redirect){
             if(target!=="deflect_projectile" && !pending) aim("deflect_projectile")
