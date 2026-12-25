@@ -30,9 +30,10 @@
         <button id="asCharacter"><img alt=""><span></span></button>
         <button id="asPlayer"><span class="initials"></span><span></span></button>
       </div>
+      <div id="emoji" role="listbox" aria-label="Emoji suggestions" hidden></div>
       <form id="compose">
         <button id="speaker" type="button" aria-label="Chat as" aria-expanded="false" aria-controls="speakers"><img id="sender" alt="" hidden><span class="initials" hidden></span></button>
-        <input aria-label="Message" maxlength="1000" autocomplete="off" placeholder="Message" disabled>
+        <input aria-label="Message" role="combobox" aria-controls="emoji" aria-autocomplete="list" aria-expanded="false" maxlength="1000" autocomplete="off" placeholder="Message" disabled>
         <button id="send" disabled>Send</button>
       </form>
     </section>
@@ -54,6 +55,7 @@
     <p id="explain" role="status">Saved in this browser for OOC chat.</p>
     <div id="tokens" role="group" aria-labelledby="welcome" hidden></div>
     <button id="spectate" type="button" hidden>im not playing lmao</button>
+    <button id="evil" type="button" hidden>i'm evil</button>
   </article>
 </div>
 </body>

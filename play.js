@@ -16,7 +16,10 @@ const input = form.querySelector("input")
 const invite = new URLSearchParams(location.hash.slice(1))
 const room = invite.get("room"), ticket = invite.get("ticket")
 const hexBytes=bytes=>Array.from(bytes,x=>x.toString(16).padStart(2,"0")).join("")
-const client=hexBytes(crypto.getRandomValues(new Uint8Array(16)))
+const clientBytes=crypto.getRandomValues(new Uint8Array(16))
+const client=hexBytes(clientBytes)
+const evilSeat=-1
+let evil=false, enemyKey
 const seatKey="dmtools.lastSeat."+room
 let receipt, table, choosing=null, claimTimer, previousSeat
 try{previousSeat=sessionStorage.getItem(seatKey)}catch{}
@@ -53,9 +56,12 @@ function notice(text) {
     toast = setTimeout(()=> $("notice").hidden = true, 3000)
 }
 let selectedId=null, labelStarted=0
+const enemyActor=u=>u.enemy && !u.echo && !u.playable
+const controls=u=>evil?enemyActor(u):u===playerUnit || u.summoner===playerUnit.id
+const speakerUnit=()=>evil?me:playerUnit
 function controlledUnit(id){
     if(!playerUnit) return null
-    return board.units.find(u=>u.id===id && u.hp>0 && (u===playerUnit || u.summoner===playerUnit.id))
+    return board.units.find(u=>u.id===id && u.hp>0 && controls(u))
 }
 function showActor(fresh){
     $("name").textContent=me.name
@@ -73,11 +79,15 @@ function selectToken(id){
         if(actor!==me){
             me=actor
             showActor(true)
+            if(evil){
+                syncHallucination(me)
+                showSpeaker()
+            }
         }
     }
     redraw()
 }
-let aimPoints=[], reactionStart=0
+let aimPoints=[], reactionStart=0, countdownStart=0
 function closeMenu() {
     aimPoints=[]
     if(menu) labelStarted=performance.now()
@@ -98,7 +108,20 @@ function seatMessage(kind,actor){
     if(!table || socket?.readyState!==1) return
     socket.send(JSON.stringify({kind,actor,client,ticket,session:table.session,hidden:document.hidden,playerName:kind==="claim"?playerName:undefined}))
 }
+function claimSeat(id){
+    if(choosing!=null || table.claims[id]) return
+    choosing=id
+    seatMessage("claim",id)
+    clearTimeout(claimTimer)
+    claimTimer=setTimeout(()=>{
+        if(choosing==null) return
+        choosing=null
+        if(table && !board) showChoices()
+    },4500)
+    showChoices()
+}
 $("spectate").onclick=()=>update(table,null)
+$("evil").onclick=()=>claimSeat(evilSeat)
 function showChoices(){
     const row=$("tokens")
     const available=table.units.filter(u=>u.playable)
@@ -108,6 +131,8 @@ function showChoices(){
     row.hidden=!available.length
     $("spectate").hidden=false
     $("spectate").disabled=choosing!=null
+    $("evil").hidden=table.enemySeat==null
+    $("evil").disabled=!table.enemySeat || choosing!=null || !!table.claims[evilSeat]
     const old=new Map(Array.from(row.children,b=>[b.dataset.id,b]))
     for(const u of available){
         const id=String(u.id)
@@ -118,18 +143,7 @@ function showChoices(){
             const img=node("img")
             img.alt=""
             button.append(img,node("div"),node("span"))
-            button.onclick=()=>{
-                if(choosing!=null || table.claims[id]) return
-                choosing=u.id
-                seatMessage("claim",u.id)
-                clearTimeout(claimTimer)
-                claimTimer=setTimeout(()=>{
-                    if(choosing==null) return
-                    choosing=null
-                    if(table && !board) showChoices()
-                },4500)
-                showChoices()
-            }
+            button.onclick=()=>claimSeat(u.id)
             row.append(button)
         }
         old.delete(id)
@@ -145,22 +159,41 @@ function syncHallucination(actor){
     document.body.classList.toggle("hallucinating",!!actor?.hallucinating)
 }
 function battlefieldPortrait(id,portrait){
-    return playerUnit?.hallucinationTokens?.[id]??portrait
+    return speakerUnit()?.hallucinationTokens?.[id]??portrait
 }
 function leaveBoard(){
     syncHallucination(null)
     setSheetOpen(false)
+    evil=false
     playerUnit=me=board=pending=choosing=null
     input.value=""
     $("profile").disabled=true
     $("join").hidden=false
     status(false)
 }
+async function readEnemyData(next){
+    enemyKey??=crypto.subtle.importKey("raw",clientBytes,"AES-GCM",false,["decrypt"])
+    const data=Uint8Array.from(atob(next.enemyData),c=>c.charCodeAt(0))
+    const params={name:"AES-GCM",iv:data.slice(0,12),additionalData:new TextEncoder().encode(next.session)}
+    const compressed=await crypto.subtle.decrypt(params,await enemyKey,data.slice(12))
+    const stream=new Blob([compressed]).stream().pipeThrough(new DecompressionStream("deflate"))
+    const {stats,hits}=await new Response(stream).json()
+    for(const unit of next.units){
+        if(stats[unit.id]) Object.assign(unit,stats[unit.id],{hiddenHp:false})
+    }
+    for(const hit of hits){
+        const current=next.hits.find(h=>h.id===hit.id && h.started===hit.started)
+        if(current) Object.assign(current,hit)
+    }
+}
 function receiveTable(next){
     table=next
-    const actor=next.units.find(u=>u.playable && next.claims?.[u.id]===receipt)
+    const ownsEnemies=next.claims?.[evilSeat]===receipt
+    const actor=ownsEnemies ? next.units.find(u=>enemyActor(u) && u.id===next.turn && u.hp>0)
+        ?? next.units.find(u=>enemyActor(u) && u.hp>0) ?? next.units.find(enemyActor)
+        : next.units.find(u=>u.playable && next.claims?.[u.id]===receipt)
     if(actor){
-        if(!playerUnit && choosing!==actor.id){
+        if(!playerUnit && choosing!==(ownsEnemies?evilSeat:actor.id)){
             seatMessage("release")
             return
         }
@@ -169,6 +202,8 @@ function receiveTable(next){
             try{sessionStorage.setItem(seatKey,receipt)}catch{}
         }
         choosing=null
+        evil=ownsEnemies
+        if(evil && board?.turn!==next.turn && actor.id===next.turn) selectedId=null
         update(next,actor)
         return
     }
@@ -181,7 +216,7 @@ function receiveTable(next){
     const playable=next.units.filter(u=>u.playable)
     const full=playable.length>0 && playable.every(u=>next.claims[u.id])
     const returning=previousSeat && Object.values(next.claims).includes(previousSeat)
-    if((full && !returning) || board?.session===next.session){
+    if((full && !returning && !next.enemySeat) || board?.session===next.session){
         choosing=null
         update(next,null)
         return
@@ -195,6 +230,7 @@ function waiting(){
         choosing=null
         $("tokens").hidden=true
         $("spectate").hidden=true
+        $("evil").hidden=true
         $("explain").textContent="Waiting for the DM to open the table."
     }
 }
@@ -214,6 +250,8 @@ window.addEventListener("pageshow",event=>{
 function connect() {
     const url = local ? "ws://127.0.0.1:18437/play" : "wss://vtt-relay.slopverse.workers.dev/ws/"+room+"?role=player"
     socket = new WebSocket(url)
+    const connection=socket
+    let incoming=Promise.resolve()
     let first = !local
     const chunks = new Map()
     socket.onmessage = ({data}) => {
@@ -241,10 +279,16 @@ function connect() {
         } else if(msg.type==="board") {
             if(first) {first=false; return}
             lastSeen = Date.now()
-            receiveTable(msg)
+            incoming=incoming.then(async()=>{
+                if(msg.claims?.[evilSeat]===receipt) await readEnemyData(msg)
+                if(socket===connection && connection.readyState===1) receiveTable(msg)
+            }).catch(error=>{
+                console.error(error)
+                if(socket===connection) connection.close()
+            })
         } else if(msg.type==="offline") {
             first=false
-            waiting()
+            incoming=incoming.then(()=>{if(socket===connection) waiting()})
         }
     }
     socket.onclose = () => {
@@ -258,7 +302,7 @@ function send(kind, args={}) {
     if (!live || (!playerUnit && kind!=="ooc") || pending || socket.readyState!==1) return
     const nonce = hexBytes(crypto.getRandomValues(new Uint8Array(16)))
     const chat=kind==="chat" || kind==="ooc"
-    const text = JSON.stringify({kind,...args,actor:chat?playerUnit?.id:me.id,playerName:playerUnit?undefined:playerName,ticket,client,nonce,session:board.session,revision:board.revision})
+    const text = JSON.stringify({kind,...args,actor:chat?speakerUnit()?.id:me.id,playerName:playerUnit?undefined:playerName,ticket,client,nonce,session:board.session,revision:board.revision})
     if(new TextEncoder().encode(text).length > 2000) return notice("Message too long for this table.")
     pending = {nonce,chat,actor:me?.id,at:Date.now(),kind:args.key==="dash"?"dash":kind}
     socket.send(text)
@@ -273,19 +317,119 @@ setInterval(()=>{
         notice("No confirmation. Check the table before retrying.")
     }
 },1000)
+function emojiImage(name,item){
+    const image=node("img",null,"serverEmoji")
+    image.alt=":"+name+":"
+    image.src="data:image/png;base64,"+item.png
+    return image
+}
+const chatMarks={"*":"em","_":"em","**":"strong","***":"strong","__":"u","~~":"s"}
+function appendChatText(element,text,numbers=false){
+    const stack=[]
+    let start=0
+    for(const match of text.matchAll(/```[\s\S]+?```|`[^`\n]+`|\\[*_`~\\]|:[a-zA-Z0-9_+~-]+:|\*{1,3}|~~|__|(?<!\w)_|_(?!\w)/g)){
+        const token=match[0]
+        if(token.startsWith(":")) continue
+        if(start<match.index) appendChatIcons(element,text.slice(start,match.index),numbers)
+        start=match.index+token.length
+        if(token.startsWith("`")){
+            const width=token.startsWith("```")?3:1
+            element.append(node("code",text.slice(match.index+width,start-width)))
+        }else if(token.startsWith("\\")){
+            element.append(token[1])
+        }else if(stack.at(-1)?.token===token && !/\s/.test(text[match.index-1])){
+            const {marker}=stack.pop()
+            const styled=node(chatMarks[token])
+            const content=token==="***"?node("em"):styled
+            while(marker.nextSibling) content.append(marker.nextSibling)
+            if(content!==styled) styled.append(content)
+            marker.replaceWith(styled)
+        }else{
+            const marker=document.createTextNode(token)
+            element.append(marker)
+            if(start<text.length && !/\s/.test(text[start])) stack.push({token,marker})
+        }
+    }
+    appendChatIcons(element,text.slice(start),numbers)
+}
+function appendChatIcons(element,text,numbers){
+    function append(part){
+        if(!numbers) return element.append(part)
+        part.split(/([+-]?[0-9]+(?:[.,][0-9]+)*)/).forEach((piece,i)=>{
+            if(piece) element.append(i%2 ? node("strong",piece) : piece)
+        })
+    }
+    let start=0
+    for(const match of text.matchAll(/:([a-zA-Z0-9_+~-]+):/g)){
+        const name=match[1].toLowerCase(), item=serverEmoji[name]
+        if(!item) continue
+        append(text.slice(start,match.index))
+        element.append(emojiImage(name,item))
+        start=match.index+match[0].length
+    }
+    append(text.slice(start))
+}
+const rollStarts=new Map()
+function chatDie(total,id,first){
+    const {value,values=[value],modifier,dc,header}=board.rolls[id]
+    const box=node("span",null,"chatRoll")
+    if(header || dc!=null) box.append(node("span",header??"DC "+dc,"rollDC"))
+    const pair=values.length===2
+    const stage=node("span",null,pair?"rollStage pair":"rollStage")
+    box.append(stage)
+    const now=performance.now()
+    if(id>=first) rollStarts.set(id,now)
+    const age=now-(rollStarts.get(id)??-Infinity)
+    const bonusStart=pair?2900:2200
+    const active=age<bonusStart+(modifier?1000:0)
+    if(active){
+        stage.style.setProperty("--elapsed",-age+"ms")
+        stage.style.setProperty("--bonus",bonusStart+"ms")
+        stage.style.setProperty("--final",(bonusStart+(modifier?200:0))+"ms")
+    }else rollStarts.delete(id)
+    const kept=values.indexOf(value)
+    values.forEach((natural,index)=>{
+        const winner=index===kept
+        if(!winner && age>=bonusStart) return
+        const die=node("span",null,"chatDie")
+        stage.append(die)
+        if(active){
+            die.classList.add("rolling")
+            if(pair){
+                die.style.setProperty("--slot",index?"42px":"-42px")
+                die.classList.add(winner?"kept":"discarded")
+            }
+            if(pair || modifier) die.append(node("span",natural,"rollNatural"))
+            else die.classList.add("simple")
+            if(winner && modifier) die.append(node("span",modifier>0?"+"+modifier:modifier,
+                "rollBonus "+(modifier>0?"rollGreen":"rollRed")))
+        }
+        if(winner){
+            const result=node("span",total,"rollTotal")
+            if(dc!=null) result.classList.add(Number(total)>=dc?"rollGreen":"rollRed")
+            if(total.length>2) result.style.fontSize=Math.max(1,Math.floor(68/total.length))+"px"
+            die.append(result)
+        }
+    })
+    return box
+}
 function chatHistory() {
     if(chatCount===board.count) return
     const incoming=chatCount>=0 && board.count>chatCount && board.chat.length>0
+    const first=incoming?chatCount:board.count
+    if(chatCount<0) rollStarts.clear()
+    for(const id of rollStarts.keys()) if(!board.rolls?.[id]) rollStarts.delete(id)
     chatCount=board.count
     const log=$("messages")
     if(incoming) toggleChat(true,true)
     log.replaceChildren()
+    let id=board.count-board.chat.length
     for(const [author,key,text] of board.chat) {
         const message=node("p")
         const plain=text.replace(/\*\*([0-9]+)\*\*(?= damage! It was a CRITICAL HIT!(?: \([A-Za-z /]+\))?$)/,"$1")
-        plain.split(/([+-]?[0-9]+(?:[.,][0-9]+)*)/).forEach((part,i)=>{
-            if(part) message.append(i%2 ? node("strong",part) : part)
-        })
+        if(board.rolls?.[id]) message.append(chatDie(text,id,first))
+        else appendChatText(message,plain,true)
+        id++
         if(!author){
             message.className="narration"
             log.append(message)
@@ -393,7 +537,8 @@ function syncBursts(next,previous,fresh){
 let aimPointer=null, bloomAim=null
 const bloomRadius=5*40/2, bloomRingWidth=3, bloomPopTime=280, bloomHideTime=120, bloomPopOvershoot=2
 function drawFissure(p,direction,length,scale){
-    const half=board.sporeEffects.fissure.size*scale/2
+    const spec=board.sporeEffects.fissure
+    const half=spec.size*length*scale/(2*spec.length)
     ctx.save()
     ctx.clip(world)
     ctx.translate(...p)
@@ -609,6 +754,7 @@ function drawMovementSounds(time){
 const mushroomHideTime=300, visiblePoses=new Map(), concealing=new Map()
 let hiddenTokens=new Set(), resultBlocked=false
 function visionSources(){
+    if(evil) return board.units.filter(u=>u.enemy && u.hp>0 && u.vision)
     if(playerUnit) return board.units.filter(u=>u.vision?.owner===playerUnit.id && (u.hp>0 || u===playerUnit))
     const players=new Set(board.units.filter(u=>u.playable).map(u=>u.id))
     return board.units.filter(u=>u.vision && players.has(u.vision.owner) && (u.hp>0 || u.playable))
@@ -633,7 +779,7 @@ function updateSight(){
     resultBlocked=sources.length>0 && sources.every(u=>board.result?.blocked?.includes(u.id))
 }
 function update(next,actor) {
-    const fresh = !board || next.session!==board.session || actor?.id!==playerUnit?.id
+    const fresh = !board || next.session!==board.session || (!evil && actor?.id!==playerUnit?.id)
     const previous = board
     const mapChanged=fresh || next.cols!==previous.cols || next.rows!==previous.rows ||
         JSON.stringify(next.rowSpans)!==JSON.stringify(previous.rowSpans)
@@ -652,7 +798,6 @@ function update(next,actor) {
     board=next
     tremorAt=performance.now()
     playerUnit=actor
-    syncHallucination(actor)
     if(mapChanged){
         visiblePoses.clear()
         concealing.clear()
@@ -660,6 +805,7 @@ function update(next,actor) {
     updateSight()
     const previousActor=me
     me=controlledUnit(board.reaction)??controlledUnit(fresh?null:selectedId)??playerUnit
+    syncHallucination(speakerUnit())
     $("join").hidden=true
     if(mapChanged){
         actionFloaters.length=0
@@ -749,6 +895,7 @@ function update(next,actor) {
         resumeMove=null
     }
     status(true)
+    if(board.reaction!=null && (fresh || previous.reactionStarted!==board.reactionStarted)) countdownStart=performance.now()
     if(board.reaction!=null && (fresh || previous.reaction!==board.reaction ||
         (previous.attack?.pausedAt!=null && next.attack?.pausedAt==null))) reactionStart=performance.now()
     if(previous?.reaction!=null && board.reaction==null && animation && !animation.from && next.attack?.started===previous.attack?.started){
@@ -774,7 +921,7 @@ function update(next,actor) {
     }else if(reopen) wheel("main")
     $("spectator").hidden=!!playerUnit
     $("profile").hidden=!playerUnit
-    if(playerUnit) showActor(fresh)
+    if(playerUnit) showActor(fresh || previousActor?.id!==me.id)
     else speakerMenu(false)
     showSpeaker()
     $("round").textContent="Round "+board.round
@@ -792,20 +939,21 @@ function update(next,actor) {
     redraw()
 }
 function showSpeaker(){
+    const actor=speakerUnit()
     const portrait=$("sender")
     const badge=$("speaker").querySelector(".initials")
-    const asPlayer=!playerUnit || ooc
-    avatar(portrait,playerUnit?.portrait)
+    const asPlayer=!actor || ooc
+    avatar(portrait,actor?.portrait)
     portrait.hidden=asPlayer || portrait.hidden
     badge.hidden=!asPlayer
     badge.textContent=initials(playerName)
-    avatar($("asCharacter").firstElementChild,playerUnit?.portrait)
-    $("asCharacter").lastElementChild.textContent=playerUnit?.name??""
+    avatar($("asCharacter").firstElementChild,actor?.portrait)
+    $("asCharacter").lastElementChild.textContent=actor?.name??""
     $("asPlayer").firstElementChild.textContent=badge.textContent
     $("asPlayer").lastElementChild.textContent=playerName+" · OOC"
     $("asCharacter").setAttribute("aria-pressed",String(!asPlayer))
     $("asPlayer").setAttribute("aria-pressed",String(asPlayer))
-    const speaker=asPlayer?playerName+" · OOC":playerUnit.name
+    const speaker=asPlayer?playerName+" · OOC":actor.name
     input.placeholder="Message as "+speaker
     $("speaker").setAttribute("aria-label","Chat as "+speaker)
     form.classList.toggle("ooc",asPlayer)
@@ -837,7 +985,96 @@ function resetChatTimer(){
         if(!input.value && $("speakers").hidden) toggleChat(false)
     },chatTimeout)
 }
+const emojiList=$("emoji")
+let emojiNames={}, emojiIndex=0, serverEmoji=Object.create(null)
+async function loadServerEmoji(){
+    const response=await fetch("./server-emojis.json")
+    if(!response.ok) return
+    const entries=Object.values(await response.json())
+    const next=Object.create(null)
+    for(const item of entries){
+        const base=item.name.toLowerCase()
+        let name=base, suffix=0
+        while(Object.hasOwn(emojiNames,name) || next[name]) name=base+"~"+(++suffix)
+        next[name]=item
+    }
+    if(JSON.stringify(next)===JSON.stringify(serverEmoji)) return
+    serverEmoji=next
+    if(board?.chat){
+        chatCount=-1
+        chatHistory()
+        for(const bubble of speech.values()){
+            bubble.element.replaceChildren()
+            appendChatText(bubble.element,bubble.text)
+        }
+    }
+    if(document.activeElement===input) suggestEmoji()
+}
+if(local) fetch("./emoji.json").then(r=>r.json()).then(data=>{
+    emojiNames=data
+    loadServerEmoji().catch(()=>{})
+    setInterval(()=>loadServerEmoji().catch(()=>{}),60000)
+    if(document.activeElement===input) suggestEmoji()
+}).catch(()=>{})
+function hideEmoji(){
+    emojiList.hidden=true
+    input.setAttribute("aria-expanded","false")
+    input.removeAttribute("aria-activedescendant")
+}
+function highlightEmoji(index){
+    const rows=emojiList.children
+    emojiIndex=(index+rows.length)%rows.length
+    for(const row of rows) row.setAttribute("aria-selected",String(row===rows[emojiIndex]))
+    input.setAttribute("aria-activedescendant",rows[emojiIndex].id)
+    rows[emojiIndex].scrollIntoView({block:"nearest"})
+}
+function suggestEmoji(){
+    const end=input.selectionStart
+    const query=input.value.slice(0,end).match(/(?:^|[^a-zA-Z0-9_]):([a-zA-Z0-9_+~-]+)$/)
+    if(!query || end!==input.selectionEnd) return hideEmoji()
+    const prefix=query[1].toLowerCase()
+    const matches=Object.keys(serverEmoji).concat(Object.keys(emojiNames)).filter(name=>name.startsWith(prefix)).sort((a,b)=>a.length-b.length).slice(0,5)
+    if(!matches.length) return hideEmoji()
+    const start=end-prefix.length-1
+    const stop=end+input.value.slice(end).match(/^[a-zA-Z0-9_+~-]*:?/)[0].length
+    emojiList.replaceChildren()
+    for(const name of matches){
+        const row=node("button"), custom=serverEmoji[name]
+        const glyph=custom?":"+name+":":emojiNames[name][0]
+        row.type="button"
+        row.id="emoji-"+name
+        row.tabIndex=-1
+        row.setAttribute("role","option")
+        row.append(custom?emojiImage(name,custom):node("span",glyph),":"+name+":")
+        row.onpointerdown=e=>e.preventDefault()
+        row.onclick=()=>{
+            if(input.value.length+glyph.length-(stop-start)>input.maxLength) return
+            input.setRangeText(glyph,start,stop,"end")
+            input.focus()
+            hideEmoji()
+        }
+        emojiList.append(row)
+    }
+    emojiList.hidden=false
+    input.setAttribute("aria-expanded","true")
+    highlightEmoji(0)
+}
+input.addEventListener("blur",hideEmoji)
+input.addEventListener("click",suggestEmoji)
+input.addEventListener("keyup",e=>{
+    if(["ArrowLeft","ArrowRight","Home","End"].includes(e.key)) suggestEmoji()
+})
+input.addEventListener("keydown",e=>{
+    if(emojiList.hidden || e.isComposing || e.shiftKey) return
+    if(!["ArrowDown","ArrowUp","Escape","Enter","Tab"].includes(e.key)) return
+    e.preventDefault()
+    e.stopPropagation()
+    if(e.key==="Escape") hideEmoji()
+    else if(e.key==="ArrowDown" || e.key==="ArrowUp") highlightEmoji(emojiIndex+(e.key==="ArrowDown"?1:-1))
+    else emojiList.children[emojiIndex].click()
+})
 input.addEventListener("input",()=>{
+    suggestEmoji()
     if(chatTimer && !input.value) resetChatTimer()
 })
 function toggleChat(open,automatic=false) {
@@ -1215,7 +1452,7 @@ function updateTrees(tokens,time){
         const heard=movementSounds.filter(s=>soundAge(s,time)<s.duration)
         if(heard.length) tokens=tokens.concat(heard.map(s=>[...s.point,s.diameter/2]))
     }
-    const tints=playerUnit?.propTints
+    const tints=speakerUnit()?.propTints
     if(treeCoverage && treeTints===tints && !growth.size && tokens.length===treeCoverage.length &&
        tokens.every(([x,y,r],i)=>{
            const old=treeCoverage[i]
@@ -1470,7 +1707,7 @@ const announcementStyles={attack:["ATTACK","#ff6b6b"],action:["ACTION","#ffd166"
 const announcementTiming={duration:1.5,pop:.3,overshoot:2.5,fade:.5,rise:16}
 const announcementStack=46
 function announceAction(event){
-    const index=actionFloaters.findIndex(f=>f.id===event.id && f.label===event.label && f.tag===event.tag)
+    const index=actionFloaters.findIndex(f=>f.id===event.id && f.label===event.label && (f.tag===event.tag || !event.tag))
     if(index>=0) actionFloaters.splice(index,1)
     actionFloaters.unshift({...event,at:performance.now()})
     redraw()
@@ -1485,7 +1722,8 @@ function syncSpeech(lines){
     }
     for(const line of lines){
         if(speech.has(line.id)) continue
-        const element=node("div",line.text,"speech")
+        const element=node("div",null,"speech")
+        appendChatText(element,line.text)
         $("floaters").before(element)
         speech.set(line.id,{...line,element,until:performance.now()+1000*line.remaining})
     }
@@ -1525,7 +1763,12 @@ function drawActionFloater(ctx,time,bounds,f,level){
     const rise=f.rise*(1-(1-elapsed/f.duration)**2)
     const gap=(selectedId===f.id && !menu) || hitVisuals.has(f.id) ? 46 : 24
     const wheelSpace=menu && f.id===me?.id ? wheelRadius()+24*zoom : 0
-    const offset=Math.max(radius*view.z+gap*zoom,wheelSpace)+level*announcementStack*zoom
+    if(resultFloater?.id===f.id){
+        f.resultShift=Math.max(f.resultShift??0,resultFloater.shift)
+        f.resultRise=resultFloater.rise
+    }
+    const resultSpace=f.resultShift==null ? 0 : f.resultShift*view.z+(f.resultRise+announcementStack)*zoom
+    const offset=Math.max(radius*view.z+gap*zoom,wheelSpace,resultSpace)+level*announcementStack*zoom
     const below=y<offset+(f.rise+22)*zoom && y<height/2
     const cy=below ? y+offset+(18+rise)*zoom : y-offset-rise*zoom
     ctx.save()
@@ -1540,7 +1783,8 @@ function drawActionFloater(ctx,time,bounds,f,level){
     ctx.lineJoin="round"
     ctx.strokeStyle="#000"
     ctx.fillStyle=f.color
-    for(const [text,size,dy] of [[f.tag,12,-12],[f.label,22,7]]){
+    const lines=f.tag ? [[f.tag,12,-12],[f.label,22,7]] : [[f.label,22,0]]
+    for(const [text,size,dy] of lines){
         ctx.font=size+"px system-ui"
         ctx.strokeText(text,0,dy)
         ctx.fillText(text,0,dy)
@@ -1813,7 +2057,7 @@ function draw(time){
             const spec=u.exploded?board.burstVfx?.explosion:board.burstVfx?.prime
             const elapsed=Math.max(0,hitTime-burstStarts.get(u.id))
             if(spec && elapsed*spec.fps<1000*spec.frames){
-                burstEffects.push([spec,Math.floor(elapsed*spec.fps/1000),p])
+                burstEffects.push([u.exploded?{...spec,size:u.explosionSize}:spec,Math.floor(elapsed*spec.fps/1000),p])
             }else if(u.exploded && elapsed>=burstFade) burstStarts.delete(u.id)
         }
         if(u.burstRadius) p=[p[0]+drawBurstRange(u,p,hitTime),p[1]]
@@ -1887,7 +2131,7 @@ function draw(time){
             if(!spores) return false
             const frame=Math.floor(Math.max(0,hitTime-cloud.at)*spores.fps/1000)
             if(frame>=spores.frames) return false
-            drawVfxFrame(spores,frame,cloud.point)
+            drawVfxFrame(cloud.size?{...spores,size:cloud.size}:spores,frame,cloud.point)
             return true
         })
     }
@@ -1917,10 +2161,10 @@ function draw(time){
         ctx.strokeStyle="#deb0ff"
         ctx.lineWidth=2
         ctx.beginPath()
-        ctx.arc(x,y-35,13,-Math.PI/2,-Math.PI/2+Math.PI*2*clamp(1-(time-reactionStart)/(1000*board.reactionTime),0,1))
+        ctx.arc(x,y-35,13,-Math.PI/2,-Math.PI/2+Math.PI*2*clamp(1-(time-countdownStart)/(1000*board.reactionTime),0,1))
         ctx.stroke()
         ctx.fillStyle="white";ctx.font="bold 16px system-ui";ctx.textAlign="center"
-        ctx.fillText(Math.max(0,Math.ceil(board.reactionTime-(time-reactionStart)/1000)),x,y-35)
+        ctx.fillText(Math.max(0,Math.ceil(board.reactionTime-(time-countdownStart)/1000)),x,y-35)
         redraw()
     }
     if(activeVfx) drawVfx(time)
@@ -2012,7 +2256,9 @@ function wheel(which){
     const turn=(me.initiativeLeader??me.summoner??me.id)===board.turn, action=turn && me.action
     const powers=me.powers??[]
     const group=name=>powers.filter(p=>p.menu===name).map(p=>[p.name,()=>p.aim?aim(p.key):send("power",{key:p.key}),p.enabled!==false])
-    const buttons={
+    const attackParents={melee:"attacks",ranged:"attacks",prepare_melee:"prepare_attacks",prepare_ranged:"prepare_attacks"}
+    const page=attackParents[menu]??menu
+    let buttons={
         utility:group("utility"),spells:group("spells"),prepare:[],prepare_attacks:group("prepare_attacks"),prepare_ddd:group("prepare_ddd"),prepare_spells:group("prepare_spells"),
         haste:group("haste"),reaction:group("reaction"),
         main:[["Action",()=>wheel("actions"),action],["Bonus Action",()=>wheel("bonus"),turn && (me.bonuses.length>0 || powers.some(p=>p.menu==="bonus"))],["Move",()=>aim("move"),!!me.moves.length,"("+me.speed+"ft)"],[me.prone?"Stand Up":"Prone",()=>send("prone"),me.canProne,null,me.prone]],
@@ -2020,14 +2266,27 @@ function wheel(which){
         attacks:me.attacks.map(a=>[a.name,()=>a.instant?send("attack",{key:a.key,x:me.center[0],y:me.center[1]}):aim(a.key),action && a.ready!==false,a.counter]),
         ddd:me.generalActions.map(key=>[key[0].toUpperCase()+key.slice(1),()=>send("ddd",{key}),action]),
         bonus:me.bonuses.map(key=>[key.split("_").map(word=>word[0].toUpperCase()+word.slice(1)).join(" "),()=>send("bonus",{key}),turn])
-    }[menu]
+    }[page]
     if(menu==="main" && me.summoner==null) buttons.push(["End Turn",()=>send("end"),turn])
-    if(menu==="actions" || menu==="attacks" || menu==="bonus") buttons.push(...group(menu))
+    if(page==="actions" || page==="attacks" || page==="bonus") buttons.push(...group(page))
+    if(me.attackPages && (page==="attacks" || page==="prepare_attacks")){
+        const options=powers.filter(p=>p.menu===page)
+        if(page==="attacks") options.unshift(...me.attacks)
+        const pages=options.map(a=>me.attackPages[a.key])
+        if(page!==menu) buttons=buttons.filter((_,i)=>pages[i]===menu)
+        else buttons=buttons.flatMap((button,i)=>{
+            const key=pages[i]
+            if(!key) return [button]
+            if(pages.indexOf(key)!==i) return []
+            const enabled=buttons.some((b,j)=>pages[j]===key && b[2])
+            return [[key.endsWith("melee")?"Melee":"Ranged",()=>wheel(key),enabled]]
+        })
+    }
     for(const [key,label,where] of [["utility","Special","main"],["haste","Haste","main"],["spells","Spells","actions"],["prepare","Prepare","actions"],
         ["prepare_attacks","Attacks","prepare"],["prepare_ddd","General Utility","prepare"],["prepare_spells","Spells","prepare"]]){
         if(menu===where && powers.some(p=>p.menu===key || (key==="prepare" && p.menu.startsWith("prepare_")))) buttons.push([label,()=>wheel(key),true])
     }
-    const parent={attacks:"actions",ddd:"actions",actions:"main",bonus:"main",spells:"actions",prepare:"actions",prepare_attacks:"prepare",prepare_ddd:"prepare",prepare_spells:"prepare",utility:"main",haste:"main"}[menu]
+    const parent={...attackParents,attacks:"actions",ddd:"actions",actions:"main",bonus:"main",spells:"actions",prepare:"actions",prepare_attacks:"prepare",prepare_ddd:"prepare",prepare_spells:"prepare",utility:"main",haste:"main"}[menu]
     if(parent) buttons.unshift(["Cancel",()=>wheel(parent),true])
     for(const [label,handler,on,sub,active] of buttons){
         const b=node("button",null,"sector")
@@ -2071,17 +2330,25 @@ function aimOption(){
 }
 function cancelAim(){
     if(board.redirect) return
-    if(target) wheel(target==="move"?"main":aimOption()?.menu??"attacks")
+    if(target) wheel(target==="move"?"main":me.attackPages?.[target]??aimOption()?.menu??"attacks")
     else closeMenu()
 }
 const hitTest=document.createElement("canvas").getContext("2d")
+function tokenAt(at){
+    const priority=u=>u.gigantic?u.diameter:0
+    return board.units.filter(u=>u.hp>0 && !hiddenTokens.has(u.id))
+        .sort((a,b)=>priority(a)-priority(b))
+        .find(u=>distance(at,pos(u))<=20 || u.cells?.some(c=>hitTest.isPointInPath(hex(...c),...at)))
+}
 function tap(p){
     if(!live || !me || pending) return
     if(board.busy && !(board.reaction===me.id && aimOption()?.menu==="reaction")) return
     input.blur()
     const at=point(p)
     const own=me.moveCells && me.cells.some(c=>hitTest.isPointInPath(hex(...c),...at))
-    if((own || distance(at,pos(me))<=(target?20:Math.max(20,15/view.z))) && !["bloom","decay","arcane_touch","geyser","whirlpool","erupt","flood","replenish"].includes(aimedAbility())){
+    const picked=target?null:tokenAt(at)
+    const covered=me.gigantic && picked && picked!==me
+    if(!covered && (own || distance(at,pos(me))<=(target?20:Math.max(20,15/view.z))) && !["bloom","decay","arcane_touch","geyser","whirlpool","erupt","flood","replenish"].includes(aimedAbility())){
         if(menu || target) cancelAim()
         else if(selectedId===me.id) wheel("main")
         else if(me.hp>0) selectToken(me.id)
@@ -2095,7 +2362,7 @@ function tap(p){
         )).sort((a,b)=>score(a)-score(b))[0]
         if(cell) send("move",{x:cell[0],y:cell[1]})
         else {
-            const other=board.units.find(u=>u!==me && u.hp && (u===playerUnit || u.summoner===playerUnit.id) && distance(at,pos(u))<=20)
+            const other=board.units.find(u=>u!==me && u.hp && controls(u) && distance(at,pos(u))<=20)
             if(!other) return cancelAim()
             closeMenu()
             selectToken(other.id)
@@ -2114,10 +2381,8 @@ function tap(p){
         else if(aimPoints.length) args.prior=aimPoints
         send(attack.menu?"power":"attack",args)
     } else {
-        const other=board.units.find(u=>u.hp>0 && !hiddenTokens.has(u.id) && (distance(at,pos(u))<=20 ||
-            u.cells?.some(c=>hitTest.isPointInPath(hex(...c),...at))))
         closeMenu()
-        selectToken(other?.id??null)
+        selectToken(picked?.id??null)
     }
 }
 const xy=e=>[e.clientX,e.clientY-canvas.getBoundingClientRect().top]

@@ -43,7 +43,7 @@ header{height:var(--bar);padding:0 30px;justify-content:space-between;background
 main{position:absolute;inset:var(--bar) 0 0;background:radial-gradient(ellipse at 45% 40%,#18202c,#080b10 85%);overflow:hidden}
 canvas{width:100%;height:100%;display:block;touch-action:none;cursor:grab}
 canvas:active{cursor:grabbing}
-.speech{position:absolute;z-index:4;pointer-events:none;width:max-content;max-width:min(260px,78vw);max-height:35%;overflow:hidden;overflow-wrap:anywhere;white-space:pre-wrap;text-align:center;background:#2a2e36;border:1px solid #ffffff30;box-shadow:0 3px 10px #0005;border-radius:15px;padding:7px 12px;transform-origin:bottom center;animation:chatPop .3s cubic-bezier(.22,1.35,.42,1)}
+.speech{position:absolute;z-index:2;pointer-events:none;width:max-content;max-width:min(260px,78vw);max-height:35%;overflow:hidden;overflow-wrap:anywhere;white-space:pre-wrap;text-align:center;background:#2a2e36;border:1px solid #ffffff30;box-shadow:0 3px 10px #0005;border-radius:15px;padding:7px 12px;transform-origin:bottom center;animation:chatPop .3s cubic-bezier(.22,1.35,.42,1)}
 #floaters{position:absolute;inset:0;z-index:4;pointer-events:none}
 #chat,nav,article,#notice{background:var(--panel);border:1px solid var(--line);border-radius:16px;box-shadow:0 12px 44px #0004}
 nav,#chat{position:absolute;bottom:max(16px,env(safe-area-inset-bottom));overflow:hidden}
@@ -62,8 +62,43 @@ nav button{width:44px;font-size:20px}
 .line{gap:9px;align-items:flex-start;margin:10px 0 14px}
 .line img,form img{width:36px;height:36px}
 .line small{color:#b9cee8;font-size:13px}
+#messages code,.speech code{font: .94em ui-monospace,Consolas,monospace;color:#8ce5cf;background:#10141d;border-radius:4px;padding:1px 4px;white-space:pre-wrap}
 .line p{margin:4px 0 0;padding:8px 12px;background:#2a2e36;border-radius:14px;white-space:pre-wrap}
 .line div{min-width:0}
+.rollDC{display:block;text-align:center;color:#f1f3f6;font:17px/22px sans-serif}
+.rollGreen{color:#5fd35f}
+.rollRed{color:#ff5a5a}
+.rollStage{display:grid;width:128px;margin:auto}
+.rollStage.pair{width:176px}
+.chatDie{grid-area:1/1;display:grid;place-items:center;position:relative;width:128px;height:92px;margin:auto;color:white;font:26px/1 sans-serif}
+.chatDie:before,.chatDie:after{content:"";position:absolute;width:62px;height:62px;clip-path:polygon(50% 0,93.3% 25%,93.3% 75%,50% 100%,6.7% 75%,6.7% 25%);background:white}
+.chatDie:after{width:58px;height:58px;background:#2a2e36}
+.chatDie span{z-index:1;grid-area:1/1}
+.pair .chatDie{--travel:.4}
+.pair .chatDie:first-child{--travel:-.4}
+.chatDie.rolling:before,.chatDie.rolling:after{animation:chatRoll 1.4s linear var(--elapsed) both}
+.chatDie.kept{animation:chatKeep .5s ease-in-out calc(2.4s + var(--elapsed)) both}
+.chatDie.discarded{transform:translateX(var(--slot));animation:chatDiscard .5s linear calc(2.4s + var(--elapsed)) both}
+.chatDie .rollNatural{animation:chatReveal .8s linear calc(1.4s + var(--elapsed)) both,chatHide 0s calc(var(--final) + var(--elapsed)) forwards}
+.chatDie.rolling .rollTotal{animation:chatReveal 0s calc(var(--final) + var(--elapsed)) both}
+.chatDie.simple .rollTotal{animation:chatReveal .8s linear calc(1.4s + var(--elapsed)) both}
+.chatDie .rollBonus{position:absolute;left:85%;transform:translateX(-50%);font-size:18px;animation:chatBonus 1s linear calc(var(--bonus) + var(--elapsed)) both}
+@keyframes chatKeep{from{transform:translateX(var(--slot))}to{transform:translateX(0)}}
+@keyframes chatDiscard{from{opacity:1}to{opacity:0}}
+@keyframes chatHide{to{visibility:hidden}}
+@keyframes chatBonus{from{opacity:0;translate:0 0}12.5%,67%{opacity:1}to{opacity:0;translate:0 -32px}}
+@keyframes chatReveal{from{opacity:0}to{opacity:1}}
+@keyframes chatRoll{
+    from{transform:translate(0,0) rotate(0deg) scale(.2)}
+    11.43%{transform:translate(calc(30px * var(--travel,1)),-12px) rotate(145deg) scale(1.06)}
+    24.29%{transform:translate(calc(-30px * var(--travel,1)),12px) rotate(295deg)}
+    36.43%{transform:translate(calc(30px * var(--travel,1)),-8px) rotate(420deg)}
+    48.57%{transform:translate(calc(-21px * var(--travel,1)),-12px) rotate(535deg)}
+    60%{transform:translate(calc(-6px * var(--travel,1)),10px) rotate(605deg)}
+    71.43%{transform:translate(calc(12px * var(--travel,1)),5px) rotate(642deg)}
+    91.43%{transform:translate(-1px,0) rotate(661deg)}
+    to{transform:translate(0,0) rotate(660deg)}
+}
 .narration{text-align:center;color:#aaaeb7;white-space:pre-wrap}
 form{border-top:1px solid var(--line);padding:10px;gap:8px}
 input{flex:1;min-width:0;width:0;background:#292f39;padding:0 10px;border-radius:10px;font-size:16px}
@@ -74,6 +109,11 @@ form button{background:#326365;padding:0 11px;border-radius:10px}
 #speaker{width:40px;padding:0;display:grid;place-items:center;border-radius:50%;background:transparent;border:1px solid #52637a}
 #speaker:hover,#speaker[aria-expanded=true]{border-color:var(--accent)}
 .initials{width:36px;height:36px;flex:none;display:grid;place-items:center;border-radius:50%;background:#214c4d;color:#acfae4;font-size:14px;font-weight:600}
+#emoji{position:absolute;bottom:62px;left:8px;right:8px;padding:4px;border:1px solid #425067;border-radius:12px;background:#131c28;box-shadow:0 6px 24px #0008;max-height:40dvh;overflow:auto}
+#emoji button{display:flex;align-items:center;gap:10px;width:100%;height:34px;padding:0 10px;border-radius:8px;text-align:left;font-size:14px;white-space:nowrap;overflow:hidden}
+.line img.serverEmoji,img.serverEmoji{width:20px;height:20px;object-fit:contain;vertical-align:middle;border-radius:0;background:none}
+#emoji span{font-size:20px}
+#emoji [aria-selected=true],#emoji button:hover{background:#263b46;color:var(--accent)}
 #speakers{position:absolute;bottom:62px;left:8px;max-width:calc(100% - 16px);min-width:180px;padding:5px;border:1px solid #425067;border-radius:14px;background:#131c28;box-shadow:0 6px 24px #0008}
 #speakers button{display:flex;align-items:center;gap:10px;width:100%;padding:6px 10px;border-radius:9px;text-align:left;overflow-wrap:anywhere}
 #speakers img{width:36px;height:36px}
@@ -100,8 +140,11 @@ form button{background:#326365;padding:0 11px;border-radius:10px}
 #join{position:fixed;inset:0;z-index:10;overflow:auto;display:grid;place-items:center;background:radial-gradient(ellipse at top,#202d41,#080b12)}
 article{max-width:min(390px,calc(100vw - 28px));text-align:center;padding:28px;margin:14px}
 #join.picking article{width:max-content;max-width:calc(100vw - 28px);padding:clamp(14px,4vw,32px)}
-#spectate{margin-top:6px;padding:0 18px;border:1px solid #326365;border-radius:20px;color:var(--accent);background:#163031}
+#spectate,#evil{display:block;margin:6px auto 0;padding:0 18px;border:1px solid #326365;border-radius:20px;color:var(--accent);background:#163031}
 #spectate:hover:enabled,#spectate:focus-visible{background:#224646;border-color:var(--accent)}
+#evil{color:#ffb5ba;border-color:#814852;background:#3c202c}
+#evil:hover:enabled,#evil:focus-visible{background:#532b38;border-color:#ffb5ba}
+#evil:disabled{opacity:.5}
 #tokens{display:flex;gap:12px;overflow-x:auto;padding:6px 2px 10px;margin:16px auto 0;scroll-snap-type:x proximity;justify-content:safe center}
 #tokens button{flex:0 0 clamp(118px,34vw,156px);display:grid;justify-items:center;align-content:start;gap:8px;padding:16px 8px;border:1px solid #3a505c;border-radius:14px;background:#1a2633;scroll-snap-align:center;font-size:17px}
 #tokens button:hover:enabled,#tokens button:focus-visible{background:#203840;border-color:var(--accent)}
