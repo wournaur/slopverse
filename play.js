@@ -725,6 +725,21 @@ let movementSounds=[]
 function soundAge(sound,time){
     return sound.elapsed+(board.reaction==null?Math.max(0,time-sound.at)/1000:0)
 }
+function silhouetteMask(image){
+    let mask=soundMasks.get(image)
+    if(!mask){
+        mask=document.createElement("canvas")
+        mask.width=image.naturalWidth
+        mask.height=image.naturalHeight
+        const tint=mask.getContext("2d")
+        tint.drawImage(image,0,0)
+        tint.globalCompositeOperation="source-in"
+        tint.fillStyle="white"
+        tint.fillRect(0,0,mask.width,mask.height)
+        soundMasks.set(image,mask)
+    }
+    return mask
+}
 function drawMovementSounds(time){
     for(const sound of movementSounds){
         const age=soundAge(sound,time)
@@ -732,18 +747,7 @@ function drawMovementSounds(time){
         if(board.reaction==null) redraw()
         const image=images.get(battlefieldPortrait(sound.id,sound.portrait))
         if(!image?.naturalWidth) continue
-        let mask=soundMasks.get(image)
-        if(!mask){
-            mask=document.createElement("canvas")
-            mask.width=image.naturalWidth
-            mask.height=image.naturalHeight
-            const tint=mask.getContext("2d")
-            tint.drawImage(image,0,0)
-            tint.globalCompositeOperation="source-in"
-            tint.fillStyle="white"
-            tint.fillRect(0,0,mask.width,mask.height)
-            soundMasks.set(image,mask)
-        }
+        const mask=silhouetteMask(image)
         const [x,y]=sound.point, d=sound.diameter
         ctx.save()
         ctx.globalAlpha=sound.alpha*clamp(Math.min(age,sound.duration-age)/sound.fade,0,1)
@@ -774,7 +778,8 @@ function updateSight(){
         if(pose && sources.some(u=>u.vision.mushrooms?.includes(id))) concealing.set(id,{...pose,at})
         visiblePoses.delete(id)
     }
-    movementSounds=(board.sounds??[]).filter(s=>hiddenTokens.has(s.id) && board.units.some(u=>u.id===s.id && u.hp>0) &&
+    movementSounds=(board.sounds??[]).filter(s=>hiddenTokens.has(s.id) && s.id!==board.attack?.id &&
+        board.units.some(u=>u.id===s.id && u.hp>0 && !whipCaster(u)) &&
         sources.some(u=>s.listeners.includes(u.id))).map(s=>({...s,at}))
     resultBlocked=sources.length>0 && sources.every(u=>board.result?.blocked?.includes(u.id))
 }
@@ -1796,6 +1801,10 @@ function redraw(){
     if(!frame) frame=requestAnimationFrame(draw)
 }
 const whipAmplitude=8, whipWaves=3, whipSegments=40
+function whipCaster(target){
+    if(target.restrainedBy==null || !target.hp || hiddenTokens.has(target.restrainedBy)) return null
+    return board.units.find(u=>u.id===target.restrainedBy && u.hp>0)
+}
 function drawWhips(elapsed,tokenBounds){
     const attack=board.attack
     const casting=attack?.key==="thorn_whip" && (!attack.resolved || attack.missed || board.reaction!=null)
@@ -1805,9 +1814,8 @@ function drawWhips(elapsed,tokenBounds){
     ctx.lineWidth=4
     ctx.beginPath()
     for(const target of board.units){
-        if(target.restrainedBy==null || !target.hp) continue
-        const caster=board.units.find(u=>u.id===target.restrainedBy)
-        if(!caster?.hp || hiddenTokens.has(caster.id) || hiddenTokens.has(target.id)) continue
+        const caster=whipCaster(target)
+        if(!caster) continue
         const start=formAnimations.get(caster.id)?.source?pos(caster):tokenBounds[board.units.indexOf(caster)].slice(0,2)
         const end=tokenBounds[board.units.indexOf(target)].slice(0,2)
         const length=distance(start,end)
@@ -1817,7 +1825,7 @@ function drawWhips(elapsed,tokenBounds){
         ctx.moveTo(start[0]+dx,start[1]+dy)
         ctx.lineTo(end[0]-dx,end[1]-dy)
     }
-    if(casting && !hiddenTokens.has(attack.id)){
+    if(casting){
         const start=pos(board.units.find(u=>u.id===attack.id))
         const launch=attack.windup+attack.charge
         const progress=clamp(attack.missed?1-(elapsed-attack.impact)/attack.reel:(elapsed-launch)/(attack.impact-launch),0,1)
@@ -1843,16 +1851,17 @@ function slamScale(age,pose){
         1-easeOutBack((age-pose.charge)/pose.recover,pose.overshoot)
     return [1+(pose.wide-1)*amount,1+(pose.tall-1)*amount]
 }
-function drawUnitToken(u,p,portrait,radius,time,elapsed){
-    ctx.globalAlpha=u.echo?(u.hp ? .68 : 0):u.hp && !u.burrow?1:.35
-    if(u.id===me?.id){
+function drawUnitToken(u,p,portrait,radius,time,elapsed,shadow=false){
+    const image=images.get(portrait)
+    if(shadow && !image?.naturalWidth) return
+    ctx.globalAlpha=shadow ? .6 : u.echo?(u.hp ? .68 : 0):u.hp && !u.burrow?1:.35
+    if(!shadow && u.id===me?.id){
         ctx.strokeStyle="#8ce5cf"
         ctx.lineWidth=2
         circle(p,radius);ctx.stroke()
     }
-    const image=images.get(portrait)
     const squish=proneScale(u,time)
-    visiblePoses.set(u.id,{p,portrait,radius,squish,alpha:ctx.globalAlpha})
+    if(!shadow) visiblePoses.set(u.id,{p,portrait,radius,squish,alpha:ctx.globalAlpha})
     ctx.save()
     ctx.translate(...p)
     if(animation?.id===u.id && animation.key==="spinning_axe"){
@@ -1873,12 +1882,12 @@ function drawUnitToken(u,p,portrait,radius,time,elapsed){
             }
         }
     }
-    if(image?.naturalWidth) ctx.drawImage(image,-20,-20,40,40)
+    if(image?.naturalWidth) ctx.drawImage(shadow?silhouetteMask(image):image,-20,-20,40,40)
     else {
         ctx.fillStyle="#42546c";circle([0,0],18);ctx.fill()
         ctx.fillStyle="white";ctx.font="16px system-ui";ctx.textAlign="center";ctx.fillText(u.name[0],0,6)
     }
-    for(const side of u.sides??[]){
+    if(!shadow) for(const side of u.sides??[]){
         const angle=Math.PI/6+side*Math.PI/3
         ctx.fillStyle="#ff9637"
         circle([20*Math.cos(angle),20*Math.sin(angle)],3)
@@ -1981,6 +1990,7 @@ function draw(time){
     }
     const elapsed=board.attack?.pausedAt??(animation?((board.reaction!=null?reactionStart:time)-animation.at)/1000:0)
     const tokenBounds=[]
+    const silhouettes=[]
     const gigantic=[]
     const hovering=[]
     const biters=[]
@@ -1990,7 +2000,8 @@ function draw(time){
     for(const u of board.units){
         let p=pos(u)
         let leavingGiant=false
-        if(hiddenTokens.has(u.id)){
+        const shadow=hiddenTokens.has(u.id) && u.hp>0 && !u.exploded && (board.attack?.id===u.id || whipCaster(u))
+        if(hiddenTokens.has(u.id) && !shadow){
             const pose=concealing.get(u.id)
             if(pose){
                 const progress=clamp((time-pose.at)/mushroomHideTime,0,1)
@@ -2053,6 +2064,13 @@ function draw(time){
             const offset=grappleOffset(u,hitTime)
             p=[p[0]+offset[0],p[1]+offset[1]]
         }
+        if(shadow){
+            const [token,radius]=formPose(u,time)
+            concealing.delete(u.id)
+            silhouettes.push([u,p,battlefieldPortrait(u.id,token),radius])
+            tokenBounds.push([...p,0])
+            continue
+        }
         if(!u.chargingSlam && burstStarts.has(u.id)){
             const spec=u.exploded?board.burstVfx?.explosion:board.burstVfx?.prime
             const elapsed=Math.max(0,hitTime-burstStarts.get(u.id))
@@ -2111,6 +2129,7 @@ function draw(time){
         treeLayer ??= buildTreeLayer()
         if(treeLayer){
             const living=tokenBounds.map((bounds,i)=>board.units[i].hp>0?bounds:[0,0,0])
+            for(const [,p,,radius] of silhouettes) living.push([...p,radius])
             updateTrees(living,time)
             const low=treeLayer.mushrooms
             if(low) ctx.drawImage(low,0,0,low.width/treeResolution,low.height/treeResolution)
@@ -2150,6 +2169,7 @@ function draw(time){
         ctx.restore()
     }
     drawMovementSounds(time)
+    for(const pose of silhouettes) drawUnitToken(...pose,time,elapsed,true)
     drawWhips(elapsed,tokenBounds)
     aimPoints.forEach((point,i)=>{
         ctx.strokeStyle="#8ce5cf";ctx.lineWidth=2
