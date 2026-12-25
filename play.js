@@ -254,10 +254,20 @@ function connect() {
     let incoming=Promise.resolve()
     let first = !local
     const chunks = new Map()
+    let emojiParts=[]
     socket.onmessage = ({data}) => {
         if(data==="pong") return
         const msg = JSON.parse(data)
-        if(msg.type==="tex") {
+        if(msg.type==="tex" && msg.emoji!==undefined) {
+            const index=Number(msg.key.slice(6))
+            if(index===0) emojiParts=[]
+            if(index!==emojiParts.length) return
+            emojiParts.push(msg.emoji)
+            if(!msg.more){
+                applyEmoji(...JSON.parse(emojiParts.join("")))
+                emojiParts=[]
+            }
+        } else if(msg.type==="tex") {
             const url=(chunks.get(msg.key)??"")+msg.url
             if(msg.more){
                 chunks.set(msg.key,url)
@@ -992,10 +1002,8 @@ function resetChatTimer(){
 }
 const emojiList=$("emoji")
 let emojiNames={}, emojiIndex=0, serverEmoji=Object.create(null)
-async function loadServerEmoji(){
-    const response=await fetch("./server-emojis.json")
-    if(!response.ok) return
-    const entries=Object.values(await response.json())
+function applyEmoji(names,entries){
+    emojiNames=names
     const next=Object.create(null)
     for(const item of entries){
         const base=item.name.toLowerCase()
@@ -1003,9 +1011,9 @@ async function loadServerEmoji(){
         while(Object.hasOwn(emojiNames,name) || next[name]) name=base+"~"+(++suffix)
         next[name]=item
     }
-    if(JSON.stringify(next)===JSON.stringify(serverEmoji)) return
+    const changed=JSON.stringify(next)!==JSON.stringify(serverEmoji)
     serverEmoji=next
-    if(board?.chat){
+    if(changed && board?.chat){
         chatCount=-1
         chatHistory()
         for(const bubble of speech.values()){
@@ -1015,12 +1023,6 @@ async function loadServerEmoji(){
     }
     if(document.activeElement===input) suggestEmoji()
 }
-if(local) fetch("./emoji.json").then(r=>r.json()).then(data=>{
-    emojiNames=data
-    loadServerEmoji().catch(()=>{})
-    setInterval(()=>loadServerEmoji().catch(()=>{}),60000)
-    if(document.activeElement===input) suggestEmoji()
-}).catch(()=>{})
 function hideEmoji(){
     emojiList.hidden=true
     input.setAttribute("aria-expanded","false")
