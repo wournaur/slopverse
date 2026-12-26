@@ -363,7 +363,7 @@ function appendChatText(element,text,numbers=false){
     }
     appendChatIcons(element,text.slice(start),numbers)
 }
-const resourceColors={sp:"#3489f5",strain:"#eb3737",ki:"#ffd724"}
+const resourceColors={hp:"#3ea852",sp:"#3489f5",strain:"#eb3737",ki:"#ffd724"}
 function appendResourceText(element,text,numbers=false){
     function append(parent,part){
         if(!part) return
@@ -373,10 +373,10 @@ function appendResourceText(element,text,numbers=false){
         })
     }
     let start=0
-    for(const match of text.matchAll(/(?<!\w)[+-]?\d+(?:\s*\/\s*\d+)?\s+(SP(?:\/use)?|Eye Strain|Ki Points?|Ki Energy)\b/g)){
+    for(const match of text.matchAll(/(?<!\w)[+-]?\d+(?:\s*\/\s*\d+)?\s+(SP(?:\/use)?|Eye Strain|Ki Points?|Ki Energy)\b|(?<=\b[Rr]egains )\d+(?:d\d+)?(?:\s*[+-]\s*\d+(?:d\d+)?)*\s+hit points?\b/g)){
         append(element,text.slice(start,match.index))
         const span=node("span")
-        span.style.color=match[1].startsWith("Ki")?resourceColors.ki:match[1]==="Eye Strain"?resourceColors.strain:resourceColors.sp
+        span.style.color=!match[1]?resourceColors.hp:match[1].startsWith("Ki")?resourceColors.ki:match[1]==="Eye Strain"?resourceColors.strain:resourceColors.sp
         append(span,match[0])
         element.append(span)
         start=match.index+match[0].length
@@ -560,7 +560,8 @@ function syncBursts(next,previous,fresh){
     }
 }
 let aimPointer=null, bloomAim=null
-const bloomRadius=5*40/2, bloomRingWidth=3, bloomPopTime=280, bloomHideTime=120, bloomPopOvershoot=2
+const areaRadii={bloom:100,decay:100,sleep:60}
+const bloomRingWidth=3, bloomPopTime=280, bloomHideTime=120, bloomPopOvershoot=2
 function drawFissure(p,direction,length,scale){
     const spec=board.sporeEffects.fissure
     const half=spec.size*length*scale/(2*spec.length)
@@ -801,7 +802,7 @@ function updateBar(state,id,value,max,fresh,label,fill){
         if(selectedId===id && !menu) redraw()
         label.textContent=shown+" / "+max
         fill.style.width=100*state.value/max+"%"
-        if(fill.id==="fill") fill.style.background=ratio>=1?"#3ea852":ratio<.15?"#d03a3a":ratio<.5?"#d6b824":"#e08226"
+        if(fill.id==="fill") fill.style.background=ratio>=1?resourceColors.hp:ratio<.15?"#d03a3a":ratio<.5?"#d6b824":"#e08226"
         if(from!==value && progress<1) state.frame=requestAnimationFrame(paint)
     }
     paint(start)
@@ -1087,6 +1088,7 @@ function update(next,actor) {
             form.paused=null
         }
     }
+    syncExposed(next,previous,mapChanged)
     syncBursts(next,previous,mapChanged)
     syncSpores(next,previous,mapChanged)
     syncGrowth(next,previous,mapChanged)
@@ -1300,7 +1302,7 @@ function drawBloomAim(time,position,range,scale){
     if(visible) state.preview=bloomPreview(at)
     if(progress<1) redraw()
     if(size<=.01) return
-    circle(state.preview,bloomRadius*size)
+    circle(state.preview,areaRadii[aimedAbility()]*size)
     ctx.fillStyle="#e74c3c6e"
     ctx.fill()
 }
@@ -1748,7 +1750,7 @@ function drawGazes(time,bounds){
         ctx.globalAlpha=Math.min(1,age/spec.fadeIn,(duration-age)/spec.fadeOut)
         ctx.drawImage(image,x-size/2,y-size/2,size,size)
         ctx.restore()
-        if(board.reaction==null) redraw()
+        if(board.reaction==null) redrawEye(spec,age)
     }
 }
 function updateHits(next,previous,fresh){
@@ -1851,10 +1853,11 @@ function drawVfx(time){
         activeVfx=null
         return
     }
-    if(!hiddenTokens.has(v.id)) drawVfxFrame(v,frame,v.point)
+    if(!hiddenTokens.has(v.id)) drawVfxFrame(v,frame,v.point,Math.max(0,time-v.at)/1000)
 }
 const tintedSheets=new WeakMap()
 function tintedSheet(image,spec){
+    if(!spec.tint && !spec.white_tint && spec.green_tint==null) return image
     const tint=spec.green_tint
     const key=spec.tint?.join(",")??(spec.white_tint?"white":tint)
     if(!tintedSheets.has(image)) tintedSheets.set(image,new Map())
@@ -1882,18 +1885,57 @@ function tintedSheet(image,spec){
     cache.set(key,sheet)
     return sheet
 }
-function drawVfxFrame(v,frame,[x,y]){
-    redraw()
+function drawVfxFrame(v,frame,[x,y],age){
+    if(board.reaction==null || v===activeVfx){
+        if(v.fadeIn) redrawEye(v,age)
+        else if(v.shake && age<v.shake.duration) redraw()
+        else redrawAfter((frame+1)/v.fps-age)
+    }
     const image=images.get(v.image)
     if(!image?.naturalWidth) return
     const w=image.naturalWidth/v.columns, h=image.naturalHeight/v.rows
     const index=frame+(v.start??0)
-    const source=v.tint || v.white_tint || v.green_tint!=null?tintedSheet(image,v):image
+    const source=tintedSheet(image,v)
+    if(v.fadeIn){
+        ctx.save()
+        ctx.globalAlpha=Math.min(1,age/v.fadeIn,(v.fadeIn+v.hold+v.fadeOut-age)/v.fadeOut)
+    }
     ctx.drawImage(source,index%v.columns*w,Math.floor(index/v.columns)*h,w,h,
         x-v.size/2,y-v.size/2,v.size,v.size)
+    if(v.fadeIn) ctx.restore()
 }
 
 const resultFloaters=new Map()
+function boltPoint(path,t){
+    const k=Math.min(Math.floor(t),path.length-2)
+    return path[k].map((v,j)=>v+(path[k+1][j]-v)*(t-k))
+}
+function drawGuidingBolt(path,progress){
+    const end=path.length-1, head=clamp(progress,0,1)*end
+    const tail=Math.min(end*.24,72/(distance(path[0],path[end])||1)*end,head)
+    const points=[]
+    for(let i=0;i<=8;i++){
+        points.push(boltPoint(path,head-tail*(1-i/8)))
+    }
+    ctx.save()
+    ctx.lineCap="round"
+    for(const [color,width] of [["#f491196e",10],["#ffda59",5],["#ffffe8",2]]){
+        ctx.strokeStyle=color
+        for(let i=1;i<=8;i++){
+            ctx.lineWidth=Math.max(1,width*i/8)
+            ctx.beginPath()
+            ctx.moveTo(...points[i-1])
+            ctx.lineTo(...points[i])
+            ctx.stroke()
+        }
+    }
+    for(const [color,radius] of [["#ffb92464",11],["#ffda59",7],["#ffffec",4]]){
+        ctx.fillStyle=color
+        circle(points[8],radius)
+        ctx.fill()
+    }
+    ctx.restore()
+}
 function drawResultFloater(ctx,time,f){
     const elapsed=Math.max(0,(time-f.at)/1000)
     if(elapsed>=f.duration){
@@ -2027,6 +2069,18 @@ function drawActionFloater(ctx,time,bounds,f,level){
     ctx.restore()
 }
 let resumeMove=null, frame=0, floatersDirty=false
+let effectTimer=0, effectDelay=Infinity
+function redrawAfter(seconds){
+    if(seconds<=0) return redraw()
+    if(seconds>=effectDelay || frame) return
+    clearTimeout(effectTimer)
+    effectDelay=seconds
+    effectTimer=setTimeout(redraw,seconds*1000)
+}
+function redrawEye(spec,age){
+    if(age<spec.fadeIn) redraw()
+    else redrawAfter(spec.fadeIn+spec.hold-age)
+}
 function redraw(){
     if(!frame) frame=requestAnimationFrame(draw)
 }
@@ -2081,9 +2135,87 @@ function slamScale(age,pose){
         1-easeOutBack((age-pose.charge)/pose.recover,pose.overshoot)
     return [1+(pose.wide-1)*amount,1+(pose.tall-1)*amount]
 }
+const exposedWedges=new Map(), exposedMarkers=new Map()
+const exposedFade=200, exposedOpacity=.8, exposedHalfAngle=29
+function exposedWedge(diameter,radiant){
+    const key=diameter+":"+radiant
+    if(exposedWedges.has(key)) return exposedWedges.get(key)
+    const inner=diameter/2-3, outer=inner+11, center=Math.ceil(outer+14)
+    const sprite=document.createElement("canvas")
+    sprite.width=sprite.height=center*4
+    const c=sprite.getContext("2d")
+    c.scale(2,2)
+    c.translate(center,center)
+    c.fillStyle=radiant?"#ffda59f5":"#ff1820f5"
+    const angle=exposedHalfAngle*rad
+    c.beginPath()
+    c.arc(0,0,outer,-angle,angle)
+    c.arc(0,0,inner,angle,-angle,true)
+    c.closePath()
+    for(const blur of [7,2.5]){
+        c.filter=`blur(${blur*2}px)`
+        c.fill()
+    }
+    exposedWedges.set(key,sprite)
+    return sprite
+}
+function exposedAlpha(marker,time){
+    const delta=Math.max(0,time-marker.at)/exposedFade
+    return clamp(marker.from+(marker.active?delta:-delta),0,1)
+}
+function syncExposed(next,previous,fresh){
+    if(fresh) exposedMarkers.clear()
+    const now=performance.now(), time=next.reaction!=null?reactionStart:now
+    for(const id of exposedMarkers.keys()){
+        if(!next.units.some(u=>u.id===id && u.hp>0) || hiddenTokens.has(id)) exposedMarkers.delete(id)
+    }
+    for(const u of next.units){
+        if(!u.hp || hiddenTokens.has(u.id)) continue
+        const sides=u.sides??[]
+        if(!sides.length && !exposedMarkers.has(u.id)) continue
+        const markers=exposedMarkers.get(u.id)??new Map()
+        if(previous?.reaction!=null && next.reaction==null){
+            for(const marker of markers.values()) marker.at+=now-reactionStart
+        }
+        for(const side of sides){
+            if(!markers.has(side)) markers.set(side,{at:time,from:0,active:true})
+            markers.get(side).radiant=!!u.radiantSides?.includes(side)
+        }
+        for(const [side,marker] of markers){
+            const active=sides.includes(side)
+            if(active!==marker.active){
+                marker.from=exposedAlpha(marker,time)
+                marker.at=time
+                marker.active=active
+            }
+        }
+        exposedMarkers.set(u.id,markers)
+    }
+}
+function drawExposed(u,p,time){
+    const markers=exposedMarkers.get(u.id)
+    for(const [side,marker] of markers){
+        const alpha=exposedAlpha(marker,board.reaction!=null?reactionStart:time)
+        if(!marker.active && !alpha){
+            markers.delete(side)
+            continue
+        }
+        if(board.reaction==null && (!marker.active || alpha<1)) redraw()
+        const sprite=exposedWedge(u.diameter,marker.radiant)
+        const size=sprite.width/2
+        ctx.save()
+        ctx.translate(...p)
+        ctx.rotate((30+60*side)*rad)
+        ctx.globalAlpha=alpha*exposedOpacity
+        ctx.drawImage(sprite,-size/2,-size/2,size,size)
+        ctx.restore()
+    }
+    if(!markers.size) exposedMarkers.delete(u.id)
+}
 function drawUnitToken(u,p,portrait,radius,time,elapsed,shadow=false){
     const image=images.get(portrait)
     if(shadow && !image?.naturalWidth) return
+    if(!shadow && exposedMarkers.has(u.id)) drawExposed(u,p,time)
     ctx.globalAlpha=shadow ? .6 : u.echo?(u.hp ? .68 : 0):u.hp && !u.burrow?1:.35
     if(!shadow && u.id===me?.id){
         ctx.strokeStyle="#8ce5cf"
@@ -2116,12 +2248,6 @@ function drawUnitToken(u,p,portrait,radius,time,elapsed,shadow=false){
     else {
         ctx.fillStyle="#42546c";circle([0,0],18);ctx.fill()
         ctx.fillStyle="white";ctx.font="16px system-ui";ctx.textAlign="center";ctx.fillText(u.name[0],0,6)
-    }
-    if(!shadow) for(const side of u.sides??[]){
-        const angle=Math.PI/6+side*Math.PI/3
-        ctx.fillStyle="#ff9637"
-        circle([20*Math.cos(angle),20*Math.sin(angle)],3)
-        ctx.fill()
     }
     ctx.restore()
     ctx.globalAlpha=1
@@ -2220,7 +2346,13 @@ function strainLayer(x,y,radius,intensity,limit){
             brush.arc(256,256,256,0,Math.PI*2)
             brush.fill()
         }
+        paint.save()
+        paint.translate(ox,oy)
+        paint.scale(view.z,view.z)
+        paint.clip(world)
+        paint.setTransform(dpr,0,0,dpr,0,0)
         paint.drawImage(ring,x-radius,y-radius,2*radius,2*radius)
+        paint.restore()
     }
     Object.assign(state,{x,y,radius,limit,intensity,ox,oy,zoom:view.z,dpr})
     return layer
@@ -2236,11 +2368,11 @@ function drawEyeStrain(bounds,time,elapsed,ownGuides,windup){
     const far=Math.hypot(Math.max(x,width-x),Math.max(y,height-y))
     const clipped=limit<far
     ctx.save()
-    ctx.setTransform(1,0,0,1,0,0)
     if(!clipped && (radius*(.88-.8*intensity)>=far || !intensity)){
         ctx.fillStyle="#ff081033"
-        ctx.fillRect(0,0,ctx.canvas.width,ctx.canvas.height)
+        ctx.fill(world)
     }else{
+        ctx.setTransform(1,0,0,1,0,0)
         ctx.drawImage(strainLayer(x,y,radius,intensity,limit),0,0)
     }
     ctx.restore()
@@ -2294,7 +2426,7 @@ function drawAimRange(time,attack,aimingGaze){
         const scale=easeOutBack(progress,overlayOvershoot)
         if(progress<1) redraw()
         const [x,y]=pos(me)
-        if(["bloom","decay"].includes(aimedAbility())) drawBloomAim(time,[x,y],attack.bands[0][1],scale)
+        if(areaRadii[aimedAbility()]) drawBloomAim(time,[x,y],attack.bands[0][1],scale)
         else for(const [lo,hi,kind] of attack.bands){
             circle([x,y],hi*scale)
             if(lo) {ctx.moveTo(x+lo*scale,y);ctx.arc(x,y,lo*scale,0,2*Math.PI)}
@@ -2304,18 +2436,32 @@ function drawAimRange(time,attack,aimingGaze){
         ctx.restore()
     }
 }
-function drawMoveMarkers(giganticCells){
-    let foregroundMarkers
-    if(target==="move"){
-        const cells=me.moveCells ? me.moveCells.flat() : me.moves
-        const markers=new Path2D()
-        for(const cell of cells){
-            const layer=giganticCells?.has(cell.join(",")) ? (foregroundMarkers??=new Path2D()) : markers
-            layer.addPath(hex(...cell,.8))
-        }
-        ctx.fillStyle=me.moveUsesKi?"#ffd700be":"#2ecc71be"
-        ctx.fill(markers)
+const moveMarkerCache=new WeakMap()
+function fillMoveMarkers(markers){
+    for(const [color,path] of markers){
+        ctx.fillStyle=color
+        ctx.fill(path)
     }
+}
+function drawMoveMarkers(giganticCells){
+    if(target!=="move") return
+    const cached=moveMarkerCache.get(me)
+    if(cached && cached.layered===!!giganticCells){
+        fillMoveMarkers(cached.markers)
+        return cached.foregroundMarkers
+    }
+    const cells=me.moveCells ? me.moveCells.flat() : me.moves
+    const normal=me.moveUsesKi?"#ffd700be":"#2ecc71be"
+    const markers=new Map()
+    let foregroundMarkers
+    for(const cell of cells){
+        const layer=giganticCells?.has(cell.join(",")) ? (foregroundMarkers??=new Map()) : markers
+        const color=me.fearCells?.some(([x,y])=>x===cell[0] && y===cell[1])?"#a855f7be":normal
+        if(!layer.has(color)) layer.set(color,new Path2D())
+        layer.get(color).addPath(hex(...cell,.8))
+    }
+    moveMarkerCache.set(me,{layered:!!giganticCells,markers,foregroundMarkers})
+    fillMoveMarkers(markers)
     return foregroundMarkers
 }
 function drawAimPoints(){
@@ -2338,13 +2484,27 @@ function drawReactionTimer(time){
         redraw()
     }
 }
-function drawWindup(start,end){
+function drawWindup(start,end,boltPath,progress){
+    if(boltPath){
+        const head=progress*(boltPath.length-1)
+        if(head<=0) return
+        ctx.lineWidth=14
+        ctx.strokeStyle='rgba(231,76,60,'+Math.floor(90+85*progress)/255+')'
+        ctx.beginPath()
+        ctx.moveTo(...boltPath[0])
+        for(let i=1;i<head;i++) ctx.lineTo(...boltPath[i])
+        ctx.lineTo(...boltPoint(boltPath,head))
+        ctx.stroke()
+        return
+    }
     ctx.lineWidth=12
     ctx.strokeStyle="#e74c3caa"
     ctx.beginPath();ctx.moveTo(...start);ctx.lineTo(...end);ctx.stroke()
 }
 function draw(time){
     frame=0
+    clearTimeout(effectTimer)
+    effectDelay=Infinity
     if(floatersDirty){
         floaters.clearRect(0,0,floaters.canvas.width,floaters.canvas.height)
         floatersDirty=false
@@ -2442,16 +2602,19 @@ function draw(time){
             } else if(a.point && elapsed<a.impact+(a.retract??.42)) {
                 const len=distance(p,a.point)||1
                 const along=d=>p.map((v,i)=>v+(a.point[i]-v)*d/len)
-                if(elapsed<a.windup){
-                    const end=along(len*elapsed/a.windup)
-                    if(sight!=null && u===playerUnit) windup=[p,end]
-                    else drawWindup(p,end)
+                if(elapsed<a.windup+(a.boltPath?a.charge:0)){
+                    const progress=clamp(elapsed/a.windup,0,1)
+                    const guide=[p,along(len*progress),a.boltPath,progress]
+                    if(sight!=null && u===playerUnit) windup=guide
+                    else drawWindup(...guide)
                 }
                 const t=elapsed-a.windup
                 if(a.ranged && a.key!=="thorn_whip" && (board.attack?.pausedAt!=null || (t>a.charge && elapsed<a.impact))){
                     const flight=a.impact-a.windup-a.charge
                     const d=distance(p,a.contact??a.point)*(flight>0?clamp((t-a.charge)/flight,0,1):0)
-                    if(a.key==="slingshot"){
+                    if(a.boltPath){
+                        drawGuidingBolt(a.boltPath,(t-a.charge)/flight)
+                    }else if(a.key==="slingshot"){
                         ctx.fillStyle="#ffffff";circle(along(d),4);ctx.fill()
                     }else{
                         ctx.strokeStyle=a.beam?"#70cfff":"#ffda8c";ctx.lineWidth=4
@@ -2459,7 +2622,7 @@ function draw(time){
                         if(board.attack?.pausedAt!=null){ctx.fillStyle=ctx.strokeStyle;circle(along(d),4);ctx.fill()}
                     }
                 }
-                const offset=t<0?-14*(1-(-t/a.windup)**3):t<a.charge?-14+(a.travel+14)*(t/a.charge)**2:a.travel*(1-easeOutBack((t-a.charge)/(a.retract??.42),2))
+                const offset=t<0?-14*(1-(-t/a.windup)**3):t<a.charge?-14+(a.travel+14)*(t/a.charge)**2:a.travel*(1-easeOutBack(Math.min(1,(t-a.charge)/(a.retract??.42)),2))
                 p=along(offset)
                 redraw()
             }
@@ -2481,7 +2644,7 @@ function draw(time){
             const spec=u.exploded?board.burstVfx?.explosion:board.burstVfx?.prime
             const elapsed=Math.max(0,hitTime-burstStarts.get(u.id))
             if(spec && elapsed*spec.fps<1000*spec.frames){
-                burstEffects.push([u.exploded?{...spec,size:u.explosionSize}:spec,Math.floor(elapsed*spec.fps/1000),p])
+                burstEffects.push([u.exploded?{...spec,size:u.explosionSize}:spec,Math.floor(elapsed*spec.fps/1000),p,elapsed/1000])
             }else if(u.exploded && elapsed>=burstFade) burstStarts.delete(u.id)
         }
         if(u.incenseAura){
@@ -2531,8 +2694,9 @@ function draw(time){
         for(const event of conditionStarts.values()){
             if(!u.hp || event.id!==u.id) continue
             const spec=board.sporeEffects[event.kind]
-            const frame=Math.floor(Math.max(0,hitTime-event.at)*spec.fps/1000)
-            if(frame<spec.frames) burstEffects.push([{...spec,size:Math.round(u.diameter*spec.scale)},frame,p])
+            const age=Math.max(0,hitTime-event.at)/1000
+            const frame=Math.floor(age*spec.fps)
+            if(frame<spec.frames) burstEffects.push([{...spec,size:Math.round(u.diameter*spec.scale)},frame,p,age])
         }
         if(u.biteLayer!=null) biters.push([u,p,portrait,radius])
         else if(u.hp && u.gigantic) gigantic.push([u,p,portrait,radius])
@@ -2553,10 +2717,7 @@ function draw(time){
     }
     gigantic.sort(([a],[b])=>b.diameter-a.diameter)
     for(const token of gigantic) drawUnitToken(...token,time,elapsed)
-    if(foregroundMarkers){
-        ctx.fillStyle=me.moveUsesKi?"#ffd700be":"#2ecc71be"
-        ctx.fill(foregroundMarkers)
-    }
+    if(foregroundMarkers) fillMoveMarkers(foregroundMarkers)
     for(const token of hovering) drawUnitToken(...token,time,elapsed)
     biters.sort(([a],[b])=>b.biteLayer-a.biteLayer)
     for(const token of biters) drawUnitToken(...token,time,elapsed)
@@ -2573,7 +2734,7 @@ function draw(time){
                 ctx.fill()
                 redraw()
             }else if(frame>=spores.frames) return false
-            if(frame<spores.frames) drawVfxFrame(cloud.size?{...spores,size:cloud.size}:spores,frame,cloud.point)
+            if(frame<spores.frames) drawVfxFrame(cloud.size?{...spores,size:cloud.size}:spores,frame,cloud.point,age)
             return true
         })
     }
@@ -2694,7 +2855,7 @@ function wheel(which){
     root.replaceChildren()
     const turn=(me.initiativeLeader??me.summoner??me.id)===board.turn, action=turn && me.action
     const powers=me.powers??[]
-    const group=name=>powers.filter(p=>p.menu===name).map(p=>[p.name,()=>p.aim?aim(p.key):send("power",{key:p.key}),p.enabled!==false])
+    const group=name=>powers.filter(p=>p.menu===name).map(p=>[p.name,()=>p.aim?aim(p.key):send("power",{key:p.key}),p.enabled!==false,null,p.active])
     const attackParents={melee:"attacks",ranged:"attacks",prepare_melee:"prepare_attacks",prepare_ranged:"prepare_attacks"}
     const page=attackParents[menu]??menu
     let buttons={
@@ -2790,7 +2951,7 @@ function tap(p){
     const own=me.moveCells && me.cells.some(c=>hitTest.isPointInPath(hex(...c),...at))
     const picked=target?null:tokenAt(at)
     const covered=me.gigantic && picked && picked!==me
-    if(!covered && (own || distance(at,pos(me))<=(target?20:Math.max(20,15/view.z))) && !["bloom","decay","arcane_touch","geyser","whirlpool","erupt","flood","replenish"].includes(aimedAbility())){
+    if(!covered && (own || distance(at,pos(me))<=(target?20:Math.max(20,15/view.z))) && !["bloom","decay","sleep","arcane_touch","healing_word","sanctuary","geyser","whirlpool","erupt","flood","replenish"].includes(aimedAbility())){
         if(menu || target) cancelAim()
         else if(selectedId===me.id) wheel("main")
         else if(me.hp>0) selectToken(me.id)
@@ -2812,9 +2973,9 @@ function tap(p){
     } else if(target){
         const attack=aimOption()
         if(!attack || !hitTest.isPointInPath(world,...at)) return cancelAim()
-        if(aimedAbility()==="piercing_gaze"){
-            if(!me.gazeTargets?.includes(tokenAt(at)?.id)) return
-        }else if(attack.bands.length && distance(at,pos(me))>attack.bands.at(-1)[1]) return
+        const visible=aimedAbility()==="piercing_gaze"?me.gazeTargets:attack.visibleTargets
+        if(visible && (!visible.includes(tokenAt(at)?.id) || distance(at,pos(me))>(me.sightRadius??Infinity))) return
+        if(attack.bands.length && distance(at,pos(me))>attack.bands.at(-1)[1]) return
         if(aimPoints.length+1<(attack.points??(target==="eldritch_blast"?2:1))){
             aimPoints.push(at)
             redraw()
@@ -2837,7 +2998,7 @@ function measure(){
 canvas.onpointerdown=e=>{
     if(!world || pointers.size>=2) return
     input.blur()
-    if(["bloom","decay"].includes(aimedAbility())){
+    if(areaRadii[aimedAbility()]){
         aimPointer=xy(e)
         redraw()
     }
@@ -2847,7 +3008,7 @@ canvas.onpointerdown=e=>{
     else pan={start:xy(e),moved:false}
 }
 canvas.onpointermove=e=>{
-    if(target==="fissure" || ["bloom","decay"].includes(aimedAbility())){
+    if(target==="fissure" || areaRadii[aimedAbility()]){
         aimPointer=xy(e)
         redraw()
     }
