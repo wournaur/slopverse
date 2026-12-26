@@ -166,6 +166,7 @@ function leaveBoard(){
     setSheetOpen(false)
     evil=false
     playerUnit=me=board=pending=choosing=null
+    strainBorder=null
     input.value=""
     $("profile").disabled=true
     $("join").hidden=false
@@ -616,6 +617,72 @@ function proneScale(u,time){
 const panel=$("sheet"), sheetPane=$("sheetPane")
 const chatPanel=$("chat"), chatHome=chatPanel.parentElement
 let sheetTab, sheetContent
+function inventorySlot(cell,slot,body){
+    cell.dataset.slot=slot.slot
+    if(!slot.item) return
+    cell.classList.add("movable")
+    let moved=false
+    if(slot.enabled) cell.onclick=e=>{
+        if(!moved || !e.detail) send("weapon",{key:slot.key})
+    }
+    cell.onpointerdown=e=>{
+        if(!e.isPrimary || e.button!==0) return
+        moved=false
+        const rect=cell.getBoundingClientRect()
+        const revision=board.revision
+        let ghost,over,frame,x=e.clientX,y=e.clientY
+        cell.setPointerCapture(e.pointerId)
+        function hit(){
+            over?.classList.remove("dropTarget")
+            over=document.elementFromPoint(x,y)?.closest("[data-slot]")
+            if(over!==cell) over?.classList.add("dropTarget")
+        }
+        function scroll(){
+            if(!cell.isConnected) return stop()
+            const bounds=body.getBoundingClientRect()
+            const dy=y<bounds.top+32?-8:y>bounds.bottom-32?8:0
+            if(dy){
+                body.scrollTop+=dy
+                hit()
+            }
+            frame=requestAnimationFrame(scroll)
+        }
+        function stop(){
+            cancelAnimationFrame(frame)
+            ghost?.remove()
+            over?.classList.remove("dropTarget")
+            cell.classList.remove("dragSource")
+            cell.onpointermove=cell.onpointerup=cell.onlostpointercapture=cell.onpointercancel=null
+        }
+        cell.onpointermove=event=>{
+            if(event.pointerId!==e.pointerId) return
+            x=event.clientX
+            y=event.clientY
+            if(!moved){
+                if(Math.hypot(x-e.clientX,y-e.clientY)<6) return
+                moved=true
+                ghost=cell.cloneNode(true)
+                ghost.classList.add("dragItem")
+                Object.assign(ghost.style,{left:rect.left+"px",top:rect.top+"px",width:rect.width+"px",height:rect.height+"px"})
+                $("sheet").append(ghost)
+                cell.classList.add("dragSource")
+                frame=requestAnimationFrame(scroll)
+            }
+            ghost.style.transform="translate("+(x-e.clientX)+"px,"+(y-e.clientY)+"px)"
+            hit()
+        }
+        cell.onpointercancel=cell.onlostpointercapture=stop
+        cell.onpointerup=event=>{
+            if(event.pointerId!==e.pointerId) return
+            x=event.clientX
+            y=event.clientY
+            if(moved) hit()
+            stop()
+            if(over && over!==cell && cell.isConnected && board.revision===revision)
+                send("inventory",{key:slot.item,x:slot.slot,y:Number(over.dataset.slot)})
+        }
+    }
+}
 function renderSheet(tab){
     const pages=me.sheet
     if(!Object.hasOwn(pages,tab)) tab="Sheet"
@@ -640,16 +707,28 @@ function renderSheet(tab){
         if(title==="Skills") grid.classList.add("skills")
         if(columns===1 && tab!=="Sheet") grid.classList.add("entries")
         for(const [name,value,detail] of cells){
-            const cell=node("div",null,"sheetCell")
+            const slot=tab==="Inventory" && detail
+            const cell=node(slot?.enabled?"button":"div",null,"sheetCell")
             const cost=tab==="Spells" && name.match(/\d+ SP$/)
             const label=node("span",cost ? name.slice(0,cost.index) : name)
             if(cost) label.append(node("span",cost[0],"spellCost"))
             cell.append(label)
-            if(detail) cell.append(node("small",detail))
+            if(slot) inventorySlot(cell,slot,body)
+            else if(detail) cell.append(node("small",detail))
             if(value){
                 const line=node("div")
                 for(const [i,part] of value.split(/\{\/?i\}/).entries()){
-                    line.append(node(i%2?"i":"span",part))
+                    const piece=node(i%2?"i":"span")
+                    let start=0
+                    for(const match of part.matchAll(/\{color=(#[0-9a-f]{6})\}([^{}]*)\{\/color\}/gi)){
+                        const type=node("span",match[2])
+                        type.style.color=match[1]
+                        piece.append(part.slice(start,match.index),type)
+                        start=match.index+match[0].length
+                    }
+                    piece.append(part.slice(start))
+                    if(name==="Swap Incense" && i%2) piece.style.color="white"
+                    line.append(piece)
                 }
                 cell.append(line)
             }
@@ -693,7 +772,7 @@ $("dismiss").onclick=dismissSheet
 panel.oncancel=e=>{e.preventDefault();dismissSheet()}
 panel.onclick=e=>{if(e.target===panel) dismissSheet()}
 const healthDuration=1000, healthOvershoot=1.7
-let health, spellHealth
+let health, spellHealth, strainHealth
 function updateBar(state,id,value,max,fresh,label,fill){
     const reset=fresh || !state || state.id!==id
     if(!reset && state.target===value && state.max===max) return state
@@ -729,14 +808,68 @@ function updateHealth(unit,fresh){
         cancelAnimationFrame(spellHealth.frame)
         spellHealth=null
     }
+    const strain=unit.eyeStrain
+    $("profile").classList.toggle("hasStrain",!!strain)
+    $("eyeStrain").hidden=!strain
+    if(strain){
+        strainHealth=updateBar(strainHealth,id,strain.value,strain.max,fresh,$("strainValue"),$("strainFill"))
+    }else if(strainHealth){
+        cancelAnimationFrame(strainHealth.frame)
+        strainHealth=null
+    }
 }
 const soundMasks=new WeakMap()
-let movementSounds=[]
+let movementSounds=[], blindSounds=[]
 function soundAge(sound,time){
     return sound.elapsed+(board.reaction==null?Math.max(0,time-sound.at)/1000:0)
 }
-function silhouetteMask(image){
-    let mask=soundMasks.get(image)
+const gazeMasks=new WeakMap()
+let gazeHighlight=null
+function updateGazeHighlight(time,aiming){
+    if(gazeHighlight && gazeHighlight.actor!==me?.id) gazeHighlight=null
+    if(aiming && !gazeHighlight?.aiming)
+        gazeHighlight={actor:me.id,aiming:true,start:time,opacity:0}
+    const state=gazeHighlight
+    if(!state) return
+    if(aiming && (!state.targets || state.ids!==me.gazeTargets)){
+        state.ids=me.gazeTargets
+        state.targets=new Set(state.ids)
+    }
+    if(!aiming && state.aiming){
+        state.aiming=false
+        state.start=time
+        state.initial=state.opacity
+    }
+    const fraction=Math.min(1,(time-state.start)/180)
+    const eased=fraction*fraction*(3-2*fraction)
+    state.opacity=aiming ? .78*eased : state.initial*(1-eased)
+    if(fraction<1) redraw()
+    else if(!aiming) gazeHighlight=null
+}
+function drawGazeHighlight(){
+    if(!gazeHighlight?.opacity) return
+    const {opacity,targets}=gazeHighlight
+    ctx.save()
+    ctx.setTransform(dpr,0,0,dpr,0,0)
+    ctx.globalAlpha=opacity*160/255
+    ctx.fillStyle="black"
+    ctx.fillRect(0,0,width,height)
+    for(const id of targets){
+        const pose=visiblePoses.get(id)
+        if(!pose || hiddenTokens.has(id)) continue
+        const [x,y]=screen(pose.p)
+        const r=pose.radius*view.z
+        if(!r || x<-r || y<-r || x>width+r || y>height+r) continue
+        const image=images.get(pose.portrait)
+        if(!image?.naturalWidth) continue
+        ctx.globalAlpha=opacity*pose.alpha
+        const h=r*pose.squish
+        ctx.drawImage(silhouetteMask(image,gazeMasks,"#ff1515"),x-r,y-h,2*r,2*h)
+    }
+    ctx.restore()
+}
+function silhouetteMask(image,masks=soundMasks,color="white"){
+    let mask=masks.get(image)
     if(!mask){
         mask=document.createElement("canvas")
         mask.width=image.naturalWidth
@@ -744,14 +877,14 @@ function silhouetteMask(image){
         const tint=mask.getContext("2d")
         tint.drawImage(image,0,0)
         tint.globalCompositeOperation="source-in"
-        tint.fillStyle="white"
+        tint.fillStyle=color
         tint.fillRect(0,0,mask.width,mask.height)
-        soundMasks.set(image,mask)
+        masks.set(image,mask)
     }
     return mask
 }
-function drawMovementSounds(time){
-    for(const sound of movementSounds){
+function drawMovementSounds(time,sounds=movementSounds){
+    for(const sound of sounds){
         const age=soundAge(sound,time)
         if(age>=sound.duration) continue
         if(board.reaction==null) redraw()
@@ -766,7 +899,7 @@ function drawMovementSounds(time){
     }
 }
 const mushroomHideTime=300, visiblePoses=new Map(), concealing=new Map()
-let hiddenTokens=new Set(), resultBlocked=false
+let hiddenTokens=new Set()
 function visionSources(){
     if(evil) return board.units.filter(u=>u.enemy && u.hp>0 && u.vision)
     if(playerUnit) return board.units.filter(u=>u.vision?.owner===playerUnit.id && (u.hp>0 || u===playerUnit))
@@ -788,10 +921,22 @@ function updateSight(){
         if(pose && sources.some(u=>u.vision.mushrooms?.includes(id))) concealing.set(id,{...pose,at})
         visiblePoses.delete(id)
     }
-    movementSounds=(board.sounds??[]).filter(s=>hiddenTokens.has(s.id) && s.id!==board.attack?.id &&
-        board.units.some(u=>u.id===s.id && u.hp>0 && !whipCaster(u)) &&
-        sources.some(u=>s.listeners.includes(u.id))).map(s=>({...s,at}))
-    resultBlocked=sources.length>0 && sources.every(u=>board.result?.blocked?.includes(u.id))
+    movementSounds=[]
+    blindSounds=[]
+    for(const sound of board.sounds??[]){
+        const source=board.units.find(u=>u.id===sound.id)
+        if(!source?.hp) continue
+        if(playerUnit?.sightRadius!=null && sound.listeners.includes(playerUnit.id) &&
+           (!playerUnit.sightRadius || distance(sound.point,pos(playerUnit))>playerUnit.sightRadius)){
+            blindSounds.push({...sound,at})
+        }else if(hiddenTokens.has(sound.id) && sound.id!==board.attack?.id && !whipCaster(source) &&
+                 sources.some(u=>sound.listeners.includes(u.id))){
+            movementSounds.push({...sound,at})
+        }
+    }
+    for(const f of resultFloaters.values()){
+        f.hidden=sources.length>0 && sources.every(u=>f.blocked?.includes(u.id))
+    }
 }
 function update(next,actor) {
     const fresh = !board || next.session!==board.session || (!evil && actor?.id!==playerUnit?.id)
@@ -817,14 +962,14 @@ function update(next,actor) {
         visiblePoses.clear()
         concealing.clear()
     }
-    updateSight()
     const previousActor=me
     me=controlledUnit(board.reaction)??controlledUnit(fresh?null:selectedId)??playerUnit
     syncHallucination(speakerUnit())
     $("join").hidden=true
     if(mapChanged){
         actionFloaters.length=0
-        resultFloater=activeVfx=null
+        resultFloaters.clear()
+        activeVfx=null
         for(const spec of Object.values(next.sporeEffects??{})){
             const image=images.get(spec?.image)
             if(image?.naturalWidth) tintedSheet(image,spec)
@@ -833,9 +978,13 @@ function update(next,actor) {
     if(next.vfx && (mapChanged || next.vfx.started!==previous.vfx?.started)){
         activeVfx={fps:14,size:80,columns:next.vfx.frames??1,rows:1,start:0,frames:1,...next.vfx,at:performance.now()}
     }
-    if(next.result && (mapChanged || next.result.started!==previous.result?.started)){
-        resultFloater={...next.result,at:performance.now()}
+    const results=state=>state.results??(state.result?[state.result]:[])
+    for(const event of results(next)){
+        if(mapChanged || !results(previous).some(old=>old.id===event.id && old.started===event.started)){
+            resultFloaters.set(event.id,{...event,at:performance.now()})
+        }
     }
+    updateSight()
     const announcements=state=>state.indicators??(state.indicator?[state.indicator]:[])
     for(const event of announcements(next)){
         if(mapChanged || !announcements(previous).some(old=>old.id===event.id && old.started===event.started && old.label===event.label)){
@@ -1237,7 +1386,7 @@ function paintGrowingTile(ctx,cell,scale,kind){
     }
     ctx.restore()
 }
-let baseTiles=[], groundLayer=null
+let baseTiles=[], groundLayer=null, blindGrid=null
 function paintGroundPatch(ctx,patch){
     const image=images.get(patch.image)
     const size=40*(patch.image_scale??1)
@@ -1328,7 +1477,36 @@ function buildGroundLayer(){
     }
     return layer
 }
+function buildBlindGrid(){
+    const layer=mapLayer()
+    const paint=layer.getContext("2d")
+    paint.strokeStyle="#78808e"
+    paint.stroke(world)
+    const border=new Path2D()
+    const inside=(x,y)=>{
+        const span=board.rowSpans?.[y]
+        return y>=0 && y<board.rows && x>=(span?.[0]??0) && x<=(span?.[1]??board.cols-1)
+    }
+    for(let y=0;y<board.rows;y++) for(let x=0;x<board.cols;x++){
+        if(!inside(x,y)) continue
+        const down=y+(x&1)
+        const adjacent=[[x+1,down],[x,y+1],[x-1,down],[x-1,down-1],[x,y-1],[x+1,down-1]]
+        const [cx,cy]=center(x,y)
+        for(let k=0;k<6;k++){
+            if(inside(...adjacent[k])) continue
+            const a=k*Math.PI/3,b=(k+1)*Math.PI/3
+            border.moveTo(cx+R*Math.cos(a),cy+R*Math.sin(a))
+            border.lineTo(cx+R*Math.cos(b),cy+R*Math.sin(b))
+        }
+    }
+    paint.lineWidth=2
+    paint.strokeStyle="#d2d6de"
+    paint.stroke(border)
+    return layer
+}
 function buildMap(){
+    blindGrid=null
+    strainBorder=null
     mapWidth=2*R+(board.cols-1)*step
     mapHeight=40*board.rows+20
     world=new Path2D()
@@ -1536,14 +1714,45 @@ const labelOpenTime=380, labelOvershoot=2.2
 const hitVisuals=new Map()
 const flashTime=1000, closeTime=220, closeAnticipation=1.2
 const hitShakeTime=350, hitShakeAmplitude=6, hitShakeCycles=5
+const gazeStarts=new Map()
+function drawGazes(time,bounds){
+    const spec=board.gazeVfx
+    if(!spec || !gazeStarts.size) return
+    const image=images.get(spec.image)
+    const duration=spec.fadeIn+spec.hold+spec.fadeOut
+    for(const [id,event] of gazeStarts){
+        const age=Math.max(0,(time-event.at)/1000)
+        if(age>=duration){
+            gazeStarts.delete(id)
+            continue
+        }
+        const bound=bounds[board.units.findIndex(u=>u.id===id)]
+        if(!bound?.[2] || hiddenTokens.has(id) || !image?.naturalWidth) continue
+        const [x,y,radius]=bound
+        const size=2*radius*spec.scale
+        ctx.save()
+        ctx.globalAlpha=Math.min(1,age/spec.fadeIn,(duration-age)/spec.fadeOut)
+        ctx.drawImage(image,x-size/2,y-size/2,size,size)
+        ctx.restore()
+        if(board.reaction==null) redraw()
+    }
+}
 function updateHits(next,previous,fresh){
     const now=performance.now()
-    if(fresh) hitVisuals.clear()
+    if(fresh){
+        hitVisuals.clear()
+        gazeStarts.clear()
+    }
     else if(previous.reaction!=null && next.reaction==null){
+        for(const gaze of gazeStarts.values()) gaze.at+=now-reactionStart
         for(const hit of hitVisuals.values()){
             hit.at+=now-reactionStart
             hit.opened+=now-reactionStart
         }
+    }
+    for(const event of next.gazes??[]){
+        if(!fresh && previous.gazes?.some(g=>g.id===event.id && g.started===event.started)) continue
+        gazeStarts.set(event.id,{at:next.reaction!=null?reactionStart:now})
     }
     for(const event of next.hits??[]){
         if(!fresh && previous.hits?.some(h=>h.id===event.id && h.started===event.started)) continue
@@ -1567,7 +1776,8 @@ function drawTokenInfo(u,p,radius,time,hit,selected){
     const points=u.kiEnergy || u.spellPoints
     const barHeight=points?9:18
     const border=points?1:2, inner=72-2*border
-    const extra=points?barHeight+2:0
+    const spacing=barHeight+2
+    const extra=spacing*((points?1:0)+(u.eyeStrain?1:0))
     const below=u.y===0 || y-radius<(barHeight+4+extra)*zoom
     const offset=4+barHeight/2
     const barY=below ? y+radius+offset*scale : y-radius-(offset+extra)*scale
@@ -1584,11 +1794,15 @@ function drawTokenInfo(u,p,radius,time,hit,selected){
     const bars=[[barY,caption,color,ratio,Math.min(1,temp/u.max)]]
     if(points){
         const sp=u.id===me?.id && spellHealth ? spellHealth.value : points.value
-        bars.push([barY+extra*scale,Math.round(sp)+"/"+points.max,u.kiEnergy?"#ffd724":"#3489f5",sp/points.max,0])
+        bars.push([barY+spacing*scale,Math.round(sp)+"/"+points.max,u.kiEnergy?"#ffd724":"#3489f5",sp/points.max,0])
+    }
+    if(u.eyeStrain){
+        const eye=u.id===me?.id && strainHealth ? strainHealth.value : u.eyeStrain.value
+        bars.push([barY+extra*scale,Math.round(eye)+"/"+u.eyeStrain.max,"#eb3737",eye/u.eyeStrain.max,0,"#561b21"])
     }
     ctx.setTransform(dpr*scale,0,0,dpr*scale,barX*dpr,barY*dpr)
-    for(const [center,,tint,fraction,overlay] of bars){
-        for(const [fill,inset,w] of [["#0c0e14eb",0,72],["#282c36eb",border,inner],[tint,border,inner*fraction],["#ecf0f6",border,inner*overlay]]){
+    for(const [center,,tint,fraction,overlay,track="#282c36eb"] of bars){
+        for(const [fill,inset,w] of [["#0c0e14eb",0,72],[track,border,inner],[tint,border,inner*fraction],["#ecf0f6",border,inner*overlay]]){
             if(w<1) continue
             ctx.beginPath()
             ctx.roundRect(-36+inset,(center-barY)/scale-barHeight/2+inset,w,barHeight-2*inset,barHeight/2-inset)
@@ -1665,16 +1879,15 @@ function drawVfxFrame(v,frame,[x,y]){
         x-v.size/2,y-v.size/2,v.size,v.size)
 }
 
-let resultFloater=null
-function drawResultFloater(ctx,time){
-    const f=resultFloater
+const resultFloaters=new Map()
+function drawResultFloater(ctx,time,f){
     const elapsed=Math.max(0,(time-f.at)/1000)
     if(elapsed>=f.duration){
-        resultFloater=null
+        resultFloaters.delete(f.id)
         return
     }
     redraw()
-    if(resultBlocked) return
+    if(f.hidden) return
     const progress=elapsed/f.duration
     const zoom=clamp(view.z,1,2)
     const scale=zoom*easeOutBack(elapsed/f.pop,f.overshoot)
@@ -1700,7 +1913,7 @@ function drawResultFloater(ctx,time){
         return half
     }
     const half=write(f.label,28,f.color,0,0)
-    if(f.modifier) write(f.modifier,15,"#fff",0,-23)
+    if(f.modifier) write(f.modifier,15,/Resisted|Immune/.test(f.modifier)?f.color:"#fff",0,-23)
     if(f.crit){
         ctx.font="22px system-ui"
         const badge=ctx.measureText("CRIT").width/2
@@ -1770,7 +1983,8 @@ function drawActionFloater(ctx,time,bounds,f,level){
     const rise=f.rise*(1-(1-elapsed/f.duration)**2)
     const gap=(selectedId===f.id && !menu) || hitVisuals.has(f.id) ? 46 : 24
     const wheelSpace=menu && f.id===me?.id ? wheelRadius()+24*zoom : 0
-    if(resultFloater?.id===f.id){
+    const resultFloater=resultFloaters.get(f.id)
+    if(resultFloater){
         f.resultShift=Math.max(f.resultShift??0,resultFloater.shift)
         f.resultRise=resultFloater.rise
     }
@@ -1912,35 +2126,137 @@ function updateTremor(time){
     shakeY=strength*(.8*Math.sin(14.7*phase)+.2*Math.sin(8*phase))
     if(board.reaction==null) redraw()
 }
-function draw(time){
-    frame=0
-    if(floatersDirty){
-        floaters.clearRect(0,0,floaters.canvas.width,floaters.canvas.height)
-        floatersDirty=false
+let strainBorder=null
+function strainView(){
+    const radius=playerUnit.sightRadius
+    const {value,max}=playerUnit.eyeStrain
+    const stage=Math.floor(10*value/max)
+    const now=performance.now()
+    if(strainBorder?.actor!==playerUnit.id){
+        strainBorder={actor:playerUnit.id,stage,level:stage,from:stage,start:now-healthDuration,
+            target:radius,extent:radius,origin:radius,resized:now-healthDuration}
     }
-    if(!world || !board) return
-    ctx.setTransform(dpr,0,0,dpr,0,0)
-    if(board.rowSpans){
-        ctx.fillStyle="black"
-        ctx.fillRect(0,0,width,height)
-    }else ctx.clearRect(0,0,width,height)
-    updateTremor(time)
-    ctx.translate(view.x+shakeX,view.y+shakeY)
-    ctx.scale(view.z,view.z)
-    if(growth.size) updateGrowth(board.reaction!=null?reactionStart:time)
-    if(!groundLayer) groundLayer=buildGroundLayer()
-    ctx.drawImage(groundLayer,0,0,groundLayer.width/treeResolution,groundLayer.height/treeResolution)
-    for(const {kind,cell,scale,decayFrom} of growth.values()){
-        if(!terrainKinds.includes(kind)) continue
-        if(decayFrom==="mushroom" && scale<1){
-            const image=images.get("battlemap/mushroom.png")
-            const [x,y]=center(...cell)
-            if(image?.naturalWidth) ctx.drawImage(image,x-20,y-20,40,40)
+    const border=strainBorder
+    if(stage!==border.stage){
+        border.from=border.level
+        border.stage=stage
+        border.start=now
+    }
+    const progress=(now-border.start)/healthDuration
+    border.level=clamp(border.from+(stage-border.from)*easeOutBack(progress,healthOvershoot),0,10)
+    if(radius!==border.target){
+        border.origin=border.extent
+        border.target=radius
+        border.resized=now
+    }
+    const resize=(now-border.resized)/healthDuration
+    border.extent=Math.max(0,border.origin+(radius-border.origin)*easeOutBack(resize,healthOvershoot))
+    if(resize<1 || (progress<1 && radius)) redraw()
+    return border
+}
+function strainLayer(x,y,radius,intensity,limit){
+    const state=strainBorder
+    const layer=state.layer??=document.createElement("canvas")
+    const ox=view.x+shakeX,oy=view.y+shakeY
+    const reset=layer.width!==ctx.canvas.width || layer.height!==ctx.canvas.height
+    if(reset){
+        layer.width=ctx.canvas.width
+        layer.height=ctx.canvas.height
+    }
+    const moved=reset || state.ox!==ox || state.oy!==oy || state.zoom!==view.z || state.dpr!==dpr
+    if(!moved && state.limit===limit && state.radius===radius && (!radius || (state.x===x && state.y===y && state.intensity===intensity))) return layer
+    const paint=layer.getContext("2d")
+    paint.setTransform(dpr,0,0,dpr,0,0)
+    if(moved || state.radius){
+        paint.save()
+        if(!moved){
+            const pad=state.radius+2
+            paint.beginPath()
+            paint.rect(state.x-pad,state.y-pad,2*pad,2*pad)
+            paint.clip()
         }
-        if(scale>0) paintGrowingTile(ctx,cell,scale,kind)
+        paint.fillStyle="black"
+        paint.fillRect(0,0,width,height)
+        blindGrid??=buildBlindGrid()
+        paint.drawImage(blindGrid,ox,oy,blindGrid.width*view.z/treeResolution,blindGrid.height*view.z/treeResolution)
+        paint.restore()
     }
-    ctx.lineWidth=1
-    const attack=aimOption()
+    if(limit>0){
+        paint.beginPath()
+        paint.arc(x,y,limit,0,Math.PI*2)
+        paint.globalCompositeOperation="destination-out"
+        paint.fillStyle="black"
+        paint.fill()
+        paint.globalCompositeOperation="source-over"
+    }
+    if(radius>0){
+        const ring=state.ring??=document.createElement("canvas")
+        if(state.ringIntensity!==intensity){
+            state.ringIntensity=intensity
+            ring.width=ring.height=512
+            const brush=ring.getContext("2d")
+            const gradient=brush.createRadialGradient(256,256,256*(.88-.8*intensity),256,256,256)
+            for(let i=0;i<=12;i++){
+                const t=i/12,red=t*t*(3-2*t)*intensity*220/255
+                const tint=.2*(1-red),alpha=tint+red
+                gradient.addColorStop(t,"rgba("+[(255*tint+220*red)/alpha,8*tint/alpha,(16*tint+8*red)/alpha,alpha].join(",")+")")
+            }
+            brush.fillStyle=gradient
+            brush.beginPath()
+            brush.arc(256,256,256,0,Math.PI*2)
+            brush.fill()
+        }
+        paint.drawImage(ring,x-radius,y-radius,2*radius,2*radius)
+    }
+    Object.assign(state,{x,y,radius,limit,intensity,ox,oy,zoom:view.z,dpr})
+    return layer
+}
+function drawEyeStrain(bounds,time,elapsed,ownGuides,windup){
+    const index=board.units.findIndex(u=>u.id===playerUnit.id)
+    if(index<0) return
+    const [x,y]=screen(bounds[index])
+    const {extent,level}=strainView()
+    const radius=extent*view.z
+    const limit=Math.min(extent,playerUnit.sightRadius)*view.z
+    const intensity=level/10
+    const far=Math.hypot(Math.max(x,width-x),Math.max(y,height-y))
+    const clipped=limit<far
+    ctx.save()
+    ctx.setTransform(1,0,0,1,0,0)
+    if(!clipped && (radius*(.88-.8*intensity)>=far || !intensity)){
+        ctx.fillStyle="#ff081033"
+        ctx.fillRect(0,0,ctx.canvas.width,ctx.canvas.height)
+    }else{
+        ctx.drawImage(strainLayer(x,y,radius,intensity,limit),0,0)
+    }
+    ctx.restore()
+    if(ownGuides && target){
+        ctx.save()
+        ctx.lineWidth=1
+        drawAimRange(time,aimOption(),aimedAbility()==="piercing_gaze")
+        drawMoveMarkers()
+        drawAimPoints()
+        ctx.restore()
+    }
+    if(windup) drawWindup(...windup)
+    if(clipped){
+        if(blindSounds.length) drawMovementSounds(time,blindSounds)
+        const pose=visiblePoses.get(playerUnit.id)
+        if(pose && limit<Math.SQRT2*bounds[index][2]*view.z){
+            drawUnitToken(board.units[index],pose.p,pose.portrait,pose.radius,time,elapsed)
+        }
+        floaters.save()
+        floaters.beginPath()
+        floaters.arc(x*dpr,y*dpr,limit*dpr,0,Math.PI*2)
+        floaters.clip()
+        for(const bound of bounds){
+            if(!radius || distance(bounds[index],bound)>playerUnit.sightRadius) bound[2]=0
+        }
+    }
+    return clipped
+}
+
+function drawAimRange(time,attack,aimingGaze){
     if(target==="disperse_thorn_whip"){
         const progress=(time-aimStarted)/overlayDuration
         if(progress<1) redraw()
@@ -1957,7 +2273,7 @@ function draw(time){
         if(progress<1) redraw()
         const p=pos(me), at=point(aimPointer)
         drawFissure(p,[at[0]-p[0],at[1]-p[1]],attack.bands[0][1],easeOutBack(progress,overlayOvershoot))
-    }else if(attack?.bands?.length){
+    }else if(!aimingGaze && attack?.bands?.length){
         ctx.save()
         ctx.clip(world)
         const progress=(time-aimStarted)/overlayDuration
@@ -1973,23 +2289,97 @@ function draw(time){
         }
         ctx.restore()
     }
+}
+function drawMoveMarkers(giganticCells){
+    let foregroundMarkers
+    if(target==="move"){
+        const cells=me.moveCells ? me.moveCells.flat() : me.moves
+        const markers=new Path2D()
+        for(const cell of cells){
+            const layer=giganticCells?.has(cell.join(",")) ? (foregroundMarkers??=new Path2D()) : markers
+            layer.addPath(hex(...cell,.8))
+        }
+        ctx.fillStyle=me.moveUsesKi?"#ffd700be":"#2ecc71be"
+        ctx.fill(markers)
+    }
+    return foregroundMarkers
+}
+function drawAimPoints(){
+    aimPoints.forEach((point,i)=>{
+        ctx.strokeStyle="#8ce5cf";ctx.lineWidth=2
+        circle(point,18-i*3);ctx.stroke()
+    })
+}
+function drawReactionTimer(time){
+    if(board.reaction!=null && !board.redirect && !hiddenTokens.has(board.reaction)){
+        const reactor=board.units.find(u=>u.id===board.reaction)
+        const [x,y]=pos(reactor)
+        ctx.strokeStyle="#deb0ff"
+        ctx.lineWidth=2
+        ctx.beginPath()
+        ctx.arc(x,y-35,13,-Math.PI/2,-Math.PI/2+Math.PI*2*clamp(1-(time-countdownStart)/(1000*board.reactionTime),0,1))
+        ctx.stroke()
+        ctx.fillStyle="white";ctx.font="bold 16px system-ui";ctx.textAlign="center"
+        ctx.fillText(Math.max(0,Math.ceil(board.reactionTime-(time-countdownStart)/1000)),x,y-35)
+        redraw()
+    }
+}
+function drawWindup(start,end){
+    ctx.lineWidth=12
+    ctx.strokeStyle="#e74c3caa"
+    ctx.beginPath();ctx.moveTo(...start);ctx.lineTo(...end);ctx.stroke()
+}
+function draw(time){
+    frame=0
+    if(floatersDirty){
+        floaters.clearRect(0,0,floaters.canvas.width,floaters.canvas.height)
+        floatersDirty=false
+    }
+    if(!world || !board) return
+    ctx.setTransform(dpr,0,0,dpr,0,0)
+    if(board.rowSpans){
+        ctx.fillStyle="black"
+        ctx.fillRect(0,0,width,height)
+    }else ctx.clearRect(0,0,width,height)
+    updateTremor(time)
+    ctx.translate(view.x+shakeX,view.y+shakeY)
+    ctx.scale(view.z,view.z)
+    const sight=playerUnit?.sightRadius
+    const cropSight=sight!=null && 2*sight*view.z<Math.min(width,height) &&
+        (!sight || (animation?.id!==playerUnit.id && !formAnimations.has(playerUnit.id) && !grappleAnimations.has(playerUnit.id)))
+    if(cropSight){
+        const [x,y]=pos(playerUnit), pad=sight ? sight+12 : 0
+        ctx.save()
+        ctx.beginPath()
+        ctx.rect(x-pad,y-pad,2*pad,2*pad)
+        ctx.clip()
+    }
+    if(growth.size) updateGrowth(board.reaction!=null?reactionStart:time)
+    if(!groundLayer) groundLayer=buildGroundLayer()
+    ctx.drawImage(groundLayer,0,0,groundLayer.width/treeResolution,groundLayer.height/treeResolution)
+    for(const {kind,cell,scale,decayFrom} of growth.values()){
+        if(!terrainKinds.includes(kind)) continue
+        if(decayFrom==="mushroom" && scale<1){
+            const image=images.get("battlemap/mushroom.png")
+            const [x,y]=center(...cell)
+            if(image?.naturalWidth) ctx.drawImage(image,x-20,y-20,40,40)
+        }
+        if(scale>0) paintGrowingTile(ctx,cell,scale,kind)
+    }
+    ctx.lineWidth=1
+    const attack=aimOption()
+    const aimingGaze=!!attack && aimedAbility()==="piercing_gaze"
+    updateGazeHighlight(time,aimingGaze)
+    const ownGuides=sight!=null && me===playerUnit && target!=="disperse_thorn_whip"
+    if(!ownGuides) drawAimRange(time,attack,aimingGaze)
+    let windup=null
     const giganticCells=new Set()
     for(const u of board.units){
         if(u.hp && u.gigantic && !hiddenTokens.has(u.id)){
             for(const cell of u.cells) giganticCells.add(cell.join(","))
         }
     }
-    let foregroundMarkers
-    if(target==="move"){
-        const cells=me.moveCells ? me.moveCells.flat() : me.moves
-        const markers=new Path2D()
-        for(const cell of cells){
-            const layer=giganticCells.has(cell.join(",")) ? (foregroundMarkers??=new Path2D()) : markers
-            layer.addPath(hex(...cell,.8))
-        }
-        ctx.fillStyle=me.moveUsesKi?"#ffd700be":"#2ecc71be"
-        ctx.fill(markers)
-    }
+    const foregroundMarkers=ownGuides?null:drawMoveMarkers(giganticCells)
     const elapsed=board.attack?.pausedAt??(animation?((board.reaction!=null?reactionStart:time)-animation.at)/1000:0)
     const tokenBounds=[]
     const silhouettes=[]
@@ -2039,9 +2429,9 @@ function draw(time){
                 const len=distance(p,a.point)||1
                 const along=d=>p.map((v,i)=>v+(a.point[i]-v)*d/len)
                 if(elapsed<a.windup){
-                    ctx.lineWidth=12
-                    ctx.strokeStyle="#e74c3caa"
-                    ctx.beginPath();ctx.moveTo(...p);ctx.lineTo(...along(len*elapsed/a.windup));ctx.stroke()
+                    const end=along(len*elapsed/a.windup)
+                    if(sight!=null && u===playerUnit) windup=[p,end]
+                    else drawWindup(p,end)
                 }
                 const t=elapsed-a.windup
                 if(a.ranged && a.key!=="thorn_whip" && (board.attack?.pausedAt!=null || (t>a.charge && elapsed<a.impact))){
@@ -2079,6 +2469,16 @@ function draw(time){
             if(spec && elapsed*spec.fps<1000*spec.frames){
                 burstEffects.push([u.exploded?{...spec,size:u.explosionSize}:spec,Math.floor(elapsed*spec.fps/1000),p])
             }else if(u.exploded && elapsed>=burstFade) burstStarts.delete(u.id)
+        }
+        if(u.incenseAura){
+            const aura=board.sporeEffects[u.incenseAura]
+            ctx.save()
+            ctx.clip(world)
+            circle(p,aura.radius)
+            ctx.strokeStyle=`rgba(${aura.color.join(",")},${70/255})`
+            ctx.lineWidth=2
+            ctx.stroke()
+            ctx.restore()
         }
         if(u.burstRadius) p=[p[0]+drawBurstRange(u,p,hitTime),p[1]]
         if(activeVfx?.id===u.id && activeVfx.shake){
@@ -2150,9 +2550,16 @@ function draw(time){
         sporeClouds=sporeClouds.filter(cloud=>{
             const spores=board.sporeEffects?.[cloud.kind]
             if(!spores) return false
-            const frame=Math.floor(Math.max(0,hitTime-cloud.at)*spores.fps/1000)
-            if(frame>=spores.frames) return false
-            drawVfxFrame(cloud.size?{...spores,size:cloud.size}:spores,frame,cloud.point)
+            const age=Math.max(0,hitTime-cloud.at)/1000
+            const frame=Math.floor(age*spores.fps)
+            if(age<spores.pulse){
+                const progress=age/spores.pulse
+                ctx.fillStyle=`rgba(${spores.color.join(",")},${120/255*(1-progress)**0.7})`
+                circle(cloud.point,spores.radius*easeOutBack(progress,1))
+                ctx.fill()
+                redraw()
+            }else if(frame>=spores.frames) return false
+            if(frame<spores.frames) drawVfxFrame(cloud.size?{...spores,size:cloud.size}:spores,frame,cloud.point)
             return true
         })
     }
@@ -2173,24 +2580,19 @@ function draw(time){
     drawMovementSounds(time)
     for(const pose of silhouettes) drawUnitToken(...pose,time,elapsed,true)
     drawWhips(elapsed,tokenBounds)
-    aimPoints.forEach((point,i)=>{
-        ctx.strokeStyle="#8ce5cf";ctx.lineWidth=2
-        circle(point,18-i*3);ctx.stroke()
-    })
-    if(board.reaction!=null && !board.redirect && !hiddenTokens.has(board.reaction)){
-        const reactor=board.units.find(u=>u.id===board.reaction)
-        const [x,y]=pos(reactor)
-        ctx.strokeStyle="#deb0ff"
-        ctx.lineWidth=2
-        ctx.beginPath()
-        ctx.arc(x,y-35,13,-Math.PI/2,-Math.PI/2+Math.PI*2*clamp(1-(time-countdownStart)/(1000*board.reactionTime),0,1))
-        ctx.stroke()
-        ctx.fillStyle="white";ctx.font="bold 16px system-ui";ctx.textAlign="center"
-        ctx.fillText(Math.max(0,Math.ceil(board.reactionTime-(time-countdownStart)/1000)),x,y-35)
-        redraw()
-    }
+    if(!ownGuides) drawAimPoints()
+    const ownTimer=sight!=null && board.reaction===playerUnit.id
+    if(!ownTimer) drawReactionTimer(time)
+    drawGazeHighlight()
     if(activeVfx) drawVfx(time)
-    for(const label of labels) drawTokenInfo(...label)
+    drawGazes(hitTime,tokenBounds)
+    for(const label of labels) if(sight==null || label[0]!==playerUnit) drawTokenInfo(...label)
+    if(cropSight) ctx.restore()
+    const clippedSight=sight!=null && drawEyeStrain(tokenBounds,time,elapsed,ownGuides,windup)
+    if(sight!=null){
+        for(const label of labels) if(label[0]===playerUnit) drawTokenInfo(...label)
+        if(ownTimer) drawReactionTimer(time)
+    }
     const levels=new Map()
     for(let j=0;j<actionFloaters.length;){
         const f=actionFloaters[j]
@@ -2200,13 +2602,14 @@ function draw(time){
             continue
         }
         const level=levels.get(f.id)??0
-        if(!hiddenTokens.has(f.id)) drawActionFloater(floaters,time,tokenBounds[index],f,level)
+        if(!hiddenTokens.has(f.id) && (!clippedSight || tokenBounds[index][2])) drawActionFloater(floaters,time,tokenBounds[index],f,level)
         levels.set(f.id,level+1)
         j++
     }
     drawSpeech(tokenBounds,time)
-    floatersDirty=!!(actionFloaters.length || resultFloater)
-    if(resultFloater) drawResultFloater(floaters,time)
+    floatersDirty=!!(actionFloaters.length || resultFloaters.size)
+    for(const f of resultFloaters.values()) drawResultFloater(floaters,time,f)
+    if(clippedSight) floaters.restore()
     if(menu) positionWheel()
 }
 const rad=Math.PI/180
@@ -2283,6 +2686,8 @@ function wheel(which){
     let buttons={
         utility:group("utility"),spells:group("spells"),prepare:[],prepare_attacks:group("prepare_attacks"),prepare_ddd:group("prepare_ddd"),prepare_spells:group("prepare_spells"),
         haste:group("haste"),reaction:group("reaction"),
+        swap_incense:(me.incense??[]).map(([key,name,count])=>[name,()=>send("power",{key}),
+            powers.some(p=>p.menu==="swap_incense" && p.key===key && p.enabled!==false),count]),
         main:[["Action",()=>wheel("actions"),action],["Bonus Action",()=>wheel("bonus"),turn && (me.bonuses.length>0 || powers.some(p=>p.menu==="bonus"))],["Move",()=>aim("move"),!!me.moves.length,"("+me.speed+"ft)"],[me.prone?"Stand Up":"Prone",()=>send("prone"),me.canProne,null,me.prone]],
         actions:[["Attack",()=>wheel("attacks"),action && (me.attacks.some(a=>a.ready!==false) || powers.some(p=>p.menu==="attacks"))],["General Utility",()=>wheel("ddd"),action && me.other!==false]],
         attacks:me.attacks.map(a=>[a.name,()=>a.instant?send("attack",{key:a.key,x:me.center[0],y:me.center[1]}):aim(a.key),action && a.ready!==false,a.counter]),
@@ -2291,6 +2696,7 @@ function wheel(which){
     }[page]
     if(menu==="main" && me.summoner==null) buttons.push(["End Turn",()=>send("end"),turn])
     if(page==="actions" || page==="attacks" || page==="bonus") buttons.push(...group(page))
+    if(page==="actions" && me.incense) buttons.push(["Swap Incense",()=>wheel("swap_incense"),action && me.other!==false && me.incense.length>0])
     if(me.attackPages && (page==="attacks" || page==="prepare_attacks")){
         const options=powers.filter(p=>p.menu===page)
         if(page==="attacks") options.unshift(...me.attacks)
@@ -2308,7 +2714,7 @@ function wheel(which){
         ["prepare_attacks","Attacks","prepare"],["prepare_ddd","General Utility","prepare"],["prepare_spells","Spells","prepare"]]){
         if(menu===where && powers.some(p=>p.menu===key || (key==="prepare" && p.menu.startsWith("prepare_")))) buttons.push([label,()=>wheel(key),true])
     }
-    const parent={...attackParents,attacks:"actions",ddd:"actions",actions:"main",bonus:"main",spells:"actions",prepare:"actions",prepare_attacks:"prepare",prepare_ddd:"prepare",prepare_spells:"prepare",utility:"main",haste:"main"}[menu]
+    const parent={...attackParents,attacks:"actions",ddd:"actions",swap_incense:"actions",actions:"main",bonus:"main",spells:"actions",prepare:"actions",prepare_attacks:"prepare",prepare_ddd:"prepare",prepare_spells:"prepare",utility:"main",haste:"main"}[menu]
     if(parent) buttons.unshift(["Cancel",()=>wheel(parent),true])
     for(const [label,handler,on,sub,active] of buttons){
         const b=node("button",null,"sector")
@@ -2392,7 +2798,9 @@ function tap(p){
     } else if(target){
         const attack=aimOption()
         if(!attack || !hitTest.isPointInPath(world,...at)) return cancelAim()
-        if(attack.bands.length && distance(at,pos(me))>attack.bands.at(-1)[1]) return
+        if(aimedAbility()==="piercing_gaze"){
+            if(!me.gazeTargets?.includes(tokenAt(at)?.id)) return
+        }else if(attack.bands.length && distance(at,pos(me))>attack.bands.at(-1)[1]) return
         if(aimPoints.length+1<(attack.points??(target==="eldritch_blast"?2:1))){
             aimPoints.push(at)
             redraw()
