@@ -106,7 +106,7 @@ function status(connected) {
 }
 function seatMessage(kind,actor){
     if(!table || socket?.readyState!==1) return
-    socket.send(JSON.stringify({kind,actor,client,ticket,session:table.session,hidden:document.hidden,playerName:kind==="claim"?playerName:undefined}))
+    socket.send(JSON.stringify({kind,actor,client,ticket,session:table.session,hidden:document.hidden,playerName:kind==="claim" || kind==="spectate"?playerName:undefined}))
 }
 function claimSeat(id){
     if(choosing!=null || table.claims[id]) return
@@ -227,6 +227,7 @@ function receiveTable(next){
 }
 function waiting(){
     status(false)
+    $("online").hidden=true
     if(!board){
         choosing=null
         $("tokens").hidden=true
@@ -235,8 +236,11 @@ function waiting(){
         $("explain").textContent="Waiting for the DM to open the table."
     }
 }
-setInterval(()=>{if(playerUnit) seatMessage("keep")},4000)
-document.addEventListener("visibilitychange",()=>{if(playerUnit) seatMessage("keep")})
+function checkIn(){
+    if(board && live) seatMessage(playerUnit?"keep":"spectate")
+}
+setInterval(checkIn,4000)
+document.addEventListener("visibilitychange",checkIn)
 window.addEventListener("pagehide",()=>{
     clearTimeout(reconnect)
     seatMessage("release")
@@ -971,6 +975,8 @@ function update(next,actor) {
         JSON.stringify(next[key])!==JSON.stringify(previous[key])) ||
         (JSON.stringify(next.patches)!==JSON.stringify(previous.patches) && !onlyMyceliumGrew(previous,next) && !paintBloomChanges(previous,next))) groundLayer=null
     board=next
+    if(fresh && !actor) seatMessage("spectate")
+    showOnline(next.onlinePlayers)
     tremorAt=performance.now()
     playerUnit=actor
     if(mapChanged){
@@ -1249,7 +1255,31 @@ input.addEventListener("input",()=>{
     suggestEmoji()
     if(chatTimer && !input.value) resetChatTimer()
 })
+let onlineKey
+function showOnline(rows){
+    $("online").hidden=!rows
+    if(!rows) return
+    const key=JSON.stringify(rows)
+    if(key===onlineKey) return
+    onlineKey=key
+    $("onlineCount").textContent=rows.length+" Online"
+    $("onlineList").replaceChildren(...rows.map(([name,role,token])=>{
+        const row=node("li")
+        const badge=token && images.has(token) ? avatar(node("img"),token)
+            : node("span",role==="DM"?"DM":initials(role),"initials")
+        row.append(node("span",initials(name),"initials"),node("span",name),node("small","as"),badge,node("span",role))
+        return row
+    }))
+}
+function toggleOnline(open){
+    if(open && mobile()) toggleChat(false)
+    $("online").classList.toggle("closed",!open)
+    $("onlineToggle").setAttribute("aria-expanded",String(open))
+    $("onlineToggle").lastElementChild.textContent=open?"−":"+"
+}
+$("onlineToggle").onclick=()=>toggleOnline($("online").classList.contains("closed"))
 function toggleChat(open,automatic=false) {
+    if(open && mobile()) toggleOnline(false)
     clearTimeout(chatTimer)
     if(!open) speakerMenu(false)
     chatTimer=null
