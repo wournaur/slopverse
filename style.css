@@ -208,7 +208,7 @@ button.sheetCell{font-weight:400}
 .sheetCell.dragSource{opacity:.35}
 .sheetCell.dropTarget{outline:2px solid #8ce5cf;outline-offset:-2px}
 .sheetCell.dragItem{position:fixed;z-index:10;pointer-events:none;opacity:.92;box-shadow:0 5px 18px #0008;text-align:center;cursor:grabbing}
-.sheetCell small,.spellCost{color:#8ce5cf;order:1}
+.sheetCell small{color:#8ce5cf;order:1}
 .entries .sheetCell{text-align:left;line-height:1.5;padding:14px 18px}
 .skills .sheetCell{flex-direction:row;align-items:center;text-align:left}
 .skills small{order:0;font-size:12px;margin-left:auto}

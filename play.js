@@ -363,22 +363,36 @@ function appendChatText(element,text,numbers=false){
     }
     appendChatIcons(element,text.slice(start),numbers)
 }
-function appendChatIcons(element,text,numbers){
-    function append(part){
-        if(!numbers) return element.append(part)
+const resourceColors={sp:"#3489f5",strain:"#eb3737",ki:"#ffd724"}
+function appendResourceText(element,text,numbers=false){
+    function append(parent,part){
+        if(!part) return
+        if(!numbers) return parent.append(part)
         part.split(/([+-]?[0-9]+(?:[.,][0-9]+)*)/).forEach((piece,i)=>{
-            if(piece) element.append(i%2 ? node("strong",piece) : piece)
+            if(piece) parent.append(i%2 ? node("strong",piece) : piece)
         })
     }
+    let start=0
+    for(const match of text.matchAll(/(?<!\w)[+-]?\d+(?:\s*\/\s*\d+)?\s+(SP(?:\/use)?|Eye Strain|Ki Points?|Ki Energy)\b/g)){
+        append(element,text.slice(start,match.index))
+        const span=node("span")
+        span.style.color=match[1].startsWith("Ki")?resourceColors.ki:match[1]==="Eye Strain"?resourceColors.strain:resourceColors.sp
+        append(span,match[0])
+        element.append(span)
+        start=match.index+match[0].length
+    }
+    append(element,text.slice(start))
+}
+function appendChatIcons(element,text,numbers){
     let start=0
     for(const match of text.matchAll(/:([a-zA-Z0-9_+~-]+):/g)){
         const name=match[1].toLowerCase(), item=serverEmoji[name]
         if(!item) continue
-        append(text.slice(start,match.index))
+        appendResourceText(element,text.slice(start,match.index),numbers)
         element.append(emojiImage(name,item))
         start=match.index+match[0].length
     }
-    append(text.slice(start))
+    appendResourceText(element,text.slice(start),numbers)
 }
 const rollStarts=new Map()
 function chatDie(total,id,first){
@@ -709,9 +723,8 @@ function renderSheet(tab){
         for(const [name,value,detail] of cells){
             const slot=tab==="Inventory" && detail
             const cell=node(slot?.enabled?"button":"div",null,"sheetCell")
-            const cost=tab==="Spells" && name.match(/\d+ SP$/)
-            const label=node("span",cost ? name.slice(0,cost.index) : name)
-            if(cost) label.append(node("span",cost[0],"spellCost"))
+            const label=node("span")
+            appendResourceText(label,name)
             cell.append(label)
             if(slot) inventorySlot(cell,slot,body)
             else if(detail) cell.append(node("small",detail))
@@ -723,10 +736,11 @@ function renderSheet(tab){
                     for(const match of part.matchAll(/\{color=(#[0-9a-f]{6})\}([^{}]*)\{\/color\}/gi)){
                         const type=node("span",match[2])
                         type.style.color=match[1]
-                        piece.append(part.slice(start,match.index),type)
+                        appendResourceText(piece,part.slice(start,match.index))
+                        piece.append(type)
                         start=match.index+match[0].length
                     }
-                    piece.append(part.slice(start))
+                    appendResourceText(piece,part.slice(start))
                     if(name==="Swap Incense" && i%2) piece.style.color="white"
                     line.append(piece)
                 }
@@ -802,7 +816,7 @@ function updateHealth(unit,fresh){
     $("spellPoints").hidden=!points
     if(points){
         $("spellPoints").setAttribute("aria-label",unit.kiEnergy?"Ki Energy":"Spell points")
-        $("spellFill").style.background=unit.kiEnergy?"#ffd724":""
+        $("spellFill").style.background=unit.kiEnergy?resourceColors.ki:""
         spellHealth=updateBar(spellHealth,id,points.value,points.max,fresh,$("spellValue"),$("spellFill"))
     }else if(spellHealth){
         cancelAnimationFrame(spellHealth.frame)
@@ -1794,11 +1808,11 @@ function drawTokenInfo(u,p,radius,time,hit,selected){
     const bars=[[barY,caption,color,ratio,Math.min(1,temp/u.max)]]
     if(points){
         const sp=u.id===me?.id && spellHealth ? spellHealth.value : points.value
-        bars.push([barY+spacing*scale,Math.round(sp)+"/"+points.max,u.kiEnergy?"#ffd724":"#3489f5",sp/points.max,0])
+        bars.push([barY+spacing*scale,Math.round(sp)+"/"+points.max,u.kiEnergy?resourceColors.ki:resourceColors.sp,sp/points.max,0])
     }
     if(u.eyeStrain){
         const eye=u.id===me?.id && strainHealth ? strainHealth.value : u.eyeStrain.value
-        bars.push([barY+extra*scale,Math.round(eye)+"/"+u.eyeStrain.max,"#eb3737",eye/u.eyeStrain.max,0,"#561b21"])
+        bars.push([barY+extra*scale,Math.round(eye)+"/"+u.eyeStrain.max,resourceColors.strain,eye/u.eyeStrain.max,0,"#561b21"])
     }
     ctx.setTransform(dpr*scale,0,0,dpr*scale,barX*dpr,barY*dpr)
     for(const [center,,tint,fraction,overlay,track="#282c36eb"] of bars){
