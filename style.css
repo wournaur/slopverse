@@ -53,14 +53,21 @@ nav,#chat{position:absolute;bottom:max(16px,env(safe-area-inset-bottom));overflo
 nav{right:16px;border-radius:12px}
 nav button{width:44px;font-size:20px}
 #fit{font-size:14px;border-inline:1px solid var(--line)}
-#chat{left:16px;width:min(346px,calc(100vw - 32px))}
+#chat{left:16px;width:min(var(--chat-width,346px),calc(100vw - 32px))}
+#chatHeader{position:relative}
+#chat:not(.closed) #toggle{width:calc(100% - 36px);padding-right:6px}
+.closed #chatResize{display:none}
+#chatResize{position:absolute;right:0;top:0;width:36px;height:36px;cursor:nesw-resize;touch-action:none;color:#9aadc3}
+#chatResize:hover,#chatResize:active{color:var(--accent)}
+#chatResize::after{content:"";position:absolute;right:11px;top:11px;width:15px;height:15px;background:repeating-linear-gradient(45deg,currentColor 0 2px,transparent 2px 5px);clip-path:polygon(0 0,100% 0,100% 100%)}
 #onlineToggle,#toggle{display:flex;align-items:center;width:100%;justify-content:space-between;padding:0 16px;font-size:14px}
 #onlineToggle span:last-child,#toggle span{color:var(--accent);font-size:20px}
 #online.closed,#chat.closed{width:144px}
 .closed #onlineList,.closed #conversation{display:none}
 @keyframes chatPop{from{transform:scale(.86)}to{transform:scale(1)}}
 #chat:not(.closed){transform-origin:bottom left;animation:chatPop .3s cubic-bezier(.22,1.35,.42,1)}
-#messages{height:min(212px,38dvh);overflow-y:auto;overflow-wrap:anywhere;user-select:text;padding:0 12px;scrollbar-width:thin}
+#messages{height:var(--chat-history,min(212px,38dvh));max-height:max(42px,calc(100dvh - var(--bar) - 170px - env(safe-area-inset-bottom)));overflow-y:auto;overflow-wrap:anywhere;user-select:text;padding:0 12px;scrollbar-width:thin}
+#typing:not(:empty){padding:4px 12px 0;font-size:13px;color:#c1d5f3;overflow-wrap:anywhere}
 #messages:empty:before{content:"No messages yet";color:#919fb4;display:block;text-align:center;padding:44px 0;font-size:14px}
 .line{gap:9px;align-items:flex-start;margin:10px 0 14px}
 .line img,form img{width:36px;height:36px}
@@ -188,7 +195,7 @@ header{padding:0 12px}
 #network i{margin:0}
 #chat{z-index:4}
 main:has(#chat:not(.closed)) nav{bottom:auto;top:16px;right:auto;left:16px}
-#messages{height:min(200px,35dvh)}
+#messages{height:var(--chat-history,min(200px,35dvh))}
 }
 
 #profile{padding:0;text-align:left;font-weight:400;border-radius:10px}
@@ -227,7 +234,7 @@ button.sheetCell{font-weight:400}
 #sheet[open]{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}
 #sheetPane{grid-column:1}
 #sheet #chat{grid-row:2;margin-top:6px;margin-bottom:max(6px,env(safe-area-inset-bottom))}
-#sheet #messages{height:clamp(42px,calc(45dvh - 100px),200px)}
+#sheet #messages{height:var(--chat-history,clamp(42px,calc(45dvh - 100px),200px));max-height:max(42px,calc(60dvh - 130px))}
 .sheetCell{font-size:15px;padding:9px 5px}
 }
 @media(max-width:600px){

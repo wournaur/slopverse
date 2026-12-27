@@ -102,7 +102,11 @@ function status(connected) {
     $("status").textContent = live ? "Connected" : "Waiting for DM"
     input.disabled = $("send").disabled = !live || !!pending?.chat
     $("speaker").disabled = !playerUnit || input.disabled
-    if (!live) closeMenu()
+    if (!live) {
+        stopTyping()
+        $("typing").textContent=""
+        closeMenu()
+    }
 }
 function seatMessage(kind,actor){
     if(!table || socket?.readyState!==1) return
@@ -321,7 +325,8 @@ function send(kind, args={}) {
     if(new TextEncoder().encode(text).length > 2000) return notice("Message too long for this table.")
     pending = {nonce,chat,actor:me?.id,at:Date.now(),kind:args.key==="dash"?"dash":kind}
     socket.send(text)
-    if(!pending.chat) closeMenu()
+    if(chat) stopTyping()
+    else closeMenu()
     status(true)
 }
 setInterval(()=>{
@@ -977,6 +982,7 @@ function update(next,actor) {
     board=next
     if(fresh && !actor) seatMessage("spectate")
     showOnline(next.onlinePlayers)
+    showTyping(next.typing)
     tremorAt=performance.now()
     playerUnit=actor
     if(mapChanged){
@@ -1251,7 +1257,33 @@ input.addEventListener("keydown",e=>{
     else if(e.key==="ArrowDown" || e.key==="ArrowUp") highlightEmoji(emojiIndex+(e.key==="ArrowDown"?1:-1))
     else emojiList.children[emojiIndex].click()
 })
+let typingTimer, typingSent=0
+function stopTyping(){
+    if(!typingTimer) return
+    clearTimeout(typingTimer)
+    typingTimer=null
+    seatMessage("stopTyping")
+}
+function showTyping(rows=[]){
+    const names=rows.filter(([id])=>id!==receipt).map(([,name])=>name)
+    let label=""
+    if(names.length>3) label="Several people are typing..."
+    else if(names.length===1) label=names[0]+" is typing..."
+    else if(names.length) label=names.slice(0,-1).join(", ")+" and "+names.at(-1)+" are typing..."
+    if($("typing").textContent!==label) $("typing").textContent=label
+}
+input.addEventListener("blur",stopTyping)
 input.addEventListener("input",()=>{
+    if(!input.value.trim()) stopTyping()
+    else if(live){
+        const now=Date.now()
+        if(!typingTimer || now-typingSent>=1500){
+            seatMessage("typing")
+            typingSent=now
+        }
+        clearTimeout(typingTimer)
+        typingTimer=setTimeout(stopTyping,5000)
+    }
     suggestEmoji()
     if(chatTimer && !input.value) resetChatTimer()
 })
@@ -1281,7 +1313,10 @@ $("onlineToggle").onclick=()=>toggleOnline($("online").classList.contains("close
 function toggleChat(open,automatic=false) {
     if(open && mobile()) toggleOnline(false)
     clearTimeout(chatTimer)
-    if(!open) speakerMenu(false)
+    if(!open) {
+        stopTyping()
+        speakerMenu(false)
+    }
     chatTimer=null
     if(open && automatic) resetChatTimer()
     $("chat").classList.toggle("closed",!open)
@@ -1289,7 +1324,28 @@ function toggleChat(open,automatic=false) {
     $("toggle").lastElementChild.textContent=open?"−":"+"
     if(open) $("messages").scrollTop=$("messages").scrollHeight
 }
-$("toggle").onclick=()=>toggleChat($("chat").classList.contains("closed"))
+$("toggle").onclick=()=>toggleChat(chatPanel.classList.contains("closed"))
+const chatResize=$("chatResize")
+chatResize.onpointerdown=e=>{
+    if(e.button!==0 || !e.isPrimary) return
+    e.preventDefault()
+    clearTimeout(chatTimer)
+    const history=$("messages")
+    const bottom=history.scrollHeight-history.scrollTop-history.clientHeight<2
+    const width=chatPanel.offsetWidth, height=history.offsetHeight
+    chatResize.setPointerCapture(e.pointerId)
+    chatResize.onpointermove=move=>{
+        if(move.pointerId!==e.pointerId) return
+        const w=clamp(width+move.clientX-e.clientX,270,window.innerWidth-32)
+        const h=clamp(height+e.clientY-move.clientY,60,window.innerHeight)
+        chatPanel.style.setProperty("--chat-width",w+"px")
+        chatPanel.style.setProperty("--chat-history",h+"px")
+        if(bottom) history.scrollTop=history.scrollHeight
+    }
+    chatResize.onlostpointercapture=()=>{
+        chatResize.onpointermove=chatResize.onlostpointercapture=null
+    }
+}
 form.onsubmit=e=>{
     e.preventDefault()
     if(input.value.trim()) send(!playerUnit || ooc?"ooc":"chat",{text:input.value.trim()})
@@ -3025,8 +3081,13 @@ function measure(){
     const [a,b]=pointers.values()
     return {mid:a.map((v,i)=>(v+b[i])/2),span:Math.max(10,distance(a,b))}
 }
+canvas.oncontextmenu=e=>{
+    if(!target) return
+    e.preventDefault()
+    if(e.button===2) cancelAim()
+}
 canvas.onpointerdown=e=>{
-    if(!world || pointers.size>=2) return
+    if(e.button===2 || !world || pointers.size>=2) return
     input.blur()
     if(areaRadii[aimedAbility()]){
         aimPointer=xy(e)

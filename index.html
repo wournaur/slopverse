@@ -27,9 +27,13 @@
     <ul id="onlineList"></ul>
   </aside>
   <aside id="chat" class="closed">
-    <button id="toggle" aria-expanded="false" aria-controls="conversation">Chat <span>+</span></button>
+    <div id="chatHeader">
+      <button id="toggle" aria-expanded="false" aria-controls="conversation">Chat <span>+</span></button>
+      <div id="chatResize" aria-hidden="true"></div>
+    </div>
     <section id="conversation">
       <div id="messages" role="log"></div>
+      <div id="typing" role="status"></div>
       <div id="speakers" role="group" aria-label="Chat as" hidden>
         <button id="asCharacter"><img alt=""><span></span></button>
         <button id="asPlayer"><span class="initials"></span><span></span></button>
