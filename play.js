@@ -55,7 +55,7 @@ function notice(text) {
     clearTimeout(toast)
     toast = setTimeout(()=> $("notice").hidden = true, 3000)
 }
-let selectedId=null, labelStarted=0
+let selectedId=null, labelStarted=0, normalUnits=[]
 const enemyActor=u=>u.enemy && !u.echo && !u.playable
 const controls=u=>evil?enemyActor(u):u===playerUnit || u.summoner===playerUnit.id
 const speakerUnit=()=>evil?me:playerUnit
@@ -74,7 +74,7 @@ function showActor(fresh){
 function selectToken(id){
     if(selectedId!==id) labelStarted=performance.now()
     selectedId=id
-    if(playerUnit && board.reaction==null){
+    if(playerUnit && !controlledUnit(board.reaction)){
         const actor=controlledUnit(id)??playerUnit
         if(actor!==me){
             me=actor
@@ -321,6 +321,7 @@ function send(kind, args={}) {
     if (!live || (!playerUnit && kind!=="ooc") || pending || socket.readyState!==1) return
     const nonce = hexBytes(crypto.getRandomValues(new Uint8Array(16)))
     const chat=kind==="chat" || kind==="ooc"
+    if(!chat && board.busy && !(board.reaction===me.id && kind==="power")) return
     const text = JSON.stringify({kind,...args,actor:chat?speakerUnit()?.id:me.id,playerName:playerUnit?undefined:playerName,ticket,client,nonce,session:board.session,revision:board.revision})
     if(new TextEncoder().encode(text).length > 2000) return notice("Message too long for this table.")
     pending = {nonce,chat,actor:me?.id,at:Date.now(),kind:args.key==="dash"?"dash":kind}
@@ -980,6 +981,8 @@ function update(next,actor) {
         JSON.stringify(next[key])!==JSON.stringify(previous[key])) ||
         (JSON.stringify(next.patches)!==JSON.stringify(previous.patches) && !onlyMyceliumGrew(previous,next) && !paintBloomChanges(previous,next))) groundLayer=null
     board=next
+    if(board.reaction==null) normalUnits=board.units
+    else if(mapChanged) normalUnits=[]
     if(fresh && !actor) seatMessage("spectate")
     showOnline(next.onlinePlayers)
     showTyping(next.typing)
@@ -1032,10 +1035,14 @@ function update(next,actor) {
         fit()
         closeMenu()
     } else if(previous.revision!==board.revision) {
-        const sameActor=me?.hp>0 && me.id===previousActor?.id && !hiddenTokens.has(me.id) &&
-            board.reaction==null && previous.reaction==null && board.turn===previous.turn && board.round===previous.round
-        if(sameActor && menu==="main" && !pending) wheel("main")
-        else if(!sameActor || target!=="move" || !me.moves.length) closeMenu()
+        if(menu || target){
+            const lostActor=!me?.hp || me.id!==previousActor?.id || hiddenTokens.has(me.id)
+            const reactionChanged=previous.reaction!==board.reaction &&
+                (previous.reaction===previousActor?.id || board.reaction===me?.id)
+            if(lostActor || reactionChanged) closeMenu()
+            else if(menu) refreshWheel()
+            else if(!board.busy && !validAim()) closeMenu()
+        }
         for(const u of board.units){
             const old=previous.units.find(v=>v.id===u.id)
             if(!old && (u.id===next.tremor?.boss || u.portrait==="tokens/spore minion.png" || (u.summoner!=null && u.portrait==="tokens/lyn (soldier).png"))){
@@ -2895,7 +2902,7 @@ function wheelArc(x,y,r){
 function wheelRadius(){
     return Math.min(mobile()?170:140,(width-8)/2,(height-8)/2)
 }
-function positionWheel(hovered=null){
+function positionWheel(hovered=$("wheel").querySelector(".sector:enabled:hover")){
     const root=$("wheel")
     const [x,y]=screen(pos(me))
     const outer=mobile()?170:140, inner=mobile()?42:34
@@ -2929,6 +2936,15 @@ function positionWheel(hovered=null){
         angle+=sector
     }
 }
+let pressedSector=null
+document.addEventListener("pointerdown",e=>{
+    pressedSector=e.target.closest("#wheel .sector:enabled")
+},true)
+$("wheel").onpointercancel=()=>{pressedSector=null}
+$("wheel").addEventListener("click",e=>{
+    if(e.detail && e.target.closest(".sector")!==pressedSector) e.stopPropagation()
+    pressedSector=null
+},true)
 function wheel(which){
     if(!live || !me || pending || !me.hp) return
     canvas.style.cursor="grab"
@@ -2939,8 +2955,22 @@ function wheel(which){
     const root=$("wheel")
     root.hidden=false
     root.replaceChildren()
+    refreshWheel()
+}
+function wheelOptions(){
+    if(board.reaction!=null && board.reaction!==me.id) return normalUnits.find(u=>u.id===me.id)??me
+    return me
+}
+function validAim(){
+    if(target==="move") return me.moves.length>0
+    const option=aimOption()
+    if(!option || option.enabled===false || option.ready===false) return false
+    return !!option.menu || (me.action && (me.initiativeLeader??me.summoner??me.id)===board.turn)
+}
+function refreshWheel(){
+    const root=$("wheel")
     const turn=(me.initiativeLeader??me.summoner??me.id)===board.turn, action=turn && me.action
-    const powers=me.powers??[]
+    const {powers=[],attackPages}=wheelOptions()
     const group=name=>powers.filter(p=>p.menu===name).map(p=>[p.name,()=>p.aim?aim(p.key):send("power",{key:p.key}),p.enabled!==false,null,p.active])
     const attackParents={melee:"attacks",ranged:"attacks",prepare_melee:"prepare_attacks",prepare_ranged:"prepare_attacks"}
     const page=attackParents[menu]??menu
@@ -2958,10 +2988,10 @@ function wheel(which){
     if(menu==="main" && me.summoner==null) buttons.push(["End Turn",()=>send("end"),turn])
     if(page==="actions" || page==="attacks" || page==="bonus") buttons.push(...group(page))
     if(page==="actions" && me.incense) buttons.push(["Swap Incense",()=>wheel("swap_incense"),action && me.other!==false && me.incense.length>0])
-    if(me.attackPages && (page==="attacks" || page==="prepare_attacks")){
+    if(attackPages && (page==="attacks" || page==="prepare_attacks")){
         const options=powers.filter(p=>p.menu===page)
         if(page==="attacks") options.unshift(...me.attacks)
-        const pages=options.map(a=>me.attackPages[a.key])
+        const pages=options.map(a=>attackPages[a.key])
         if(page!==menu) buttons=buttons.filter((_,i)=>pages[i]===menu)
         else buttons=buttons.flatMap((button,i)=>{
             const key=pages[i]
@@ -2977,10 +3007,11 @@ function wheel(which){
     }
     const parent={...attackParents,attacks:"actions",ddd:"actions",swap_incense:"actions",actions:"main",bonus:"main",spells:"actions",prepare:"actions",prepare_attacks:"prepare",prepare_ddd:"prepare",prepare_spells:"prepare",utility:"main",haste:"main"}[menu]
     if(parent) buttons.unshift(["Cancel",()=>wheel(parent),true])
-    for(const [label,handler,on,sub,active] of buttons){
-        const b=node("button",null,"sector")
-        if(active) b.classList.add("active")
-        b.disabled=!on || (board.busy && which!=="reaction")
+    while(root.childElementCount>buttons.length) root.lastElementChild.remove()
+    for(const [i,[label,handler,on,sub,active]] of buttons.entries()){
+        const b=root.children[i]??node("button",null,"sector")
+        b.classList.toggle("active",!!active)
+        b.disabled=!on
         b.onclick=handler
         b.onpointerenter=e=>{
             if(e.pointerType==="mouse" && on) positionWheel(b)
@@ -2988,10 +3019,13 @@ function wheel(which){
         b.onpointerleave=e=>{
             if(e.pointerType==="mouse" && menu && b.isConnected) positionWheel()
         }
-        const caption=node("span",label.replaceAll(" ","\n"))
-        if(sub) caption.append(node("small",sub))
-        b.append(caption)
-        root.append(b)
+        const title=label.replaceAll(" ","\n")
+        if(b.textContent!==title+(sub||"")){
+            const caption=node("span",title)
+            if(sub) caption.append(node("small",sub))
+            b.replaceChildren(caption)
+        }
+        if(!b.parentNode) root.append(b)
     }
     positionWheel()
     redraw()
@@ -3015,11 +3049,11 @@ function aimedAbility(){
 }
 function aimOption(){
     if(!me) return null
-    return me.attacks.find(a=>a.key===target)??me.powers?.find(a=>a.key===target && a.aim)
+    return me.attacks.find(a=>a.key===target)??wheelOptions().powers?.find(a=>a.key===target && a.aim)
 }
 function cancelAim(){
-    if(board.redirect) return
-    if(target) wheel(target==="move"?"main":me.attackPages?.[target]??aimOption()?.menu??"attacks")
+    if(board.redirect && board.reaction===me.id) return
+    if(target) wheel(target==="move"?"main":wheelOptions().attackPages?.[target]??aimOption()?.menu??"attacks")
     else closeMenu()
 }
 const hitTest=document.createElement("canvas").getContext("2d")
@@ -3031,7 +3065,8 @@ function tokenAt(at){
 }
 function tap(p){
     if(!live || !me || pending) return
-    if(board.busy && !(board.reaction===me.id && aimOption()?.menu==="reaction")) return
+    if(board.reaction===me.id && aimOption()?.menu!=="reaction") return
+    if(board.busy && target && board.reaction!==me.id) return
     input.blur()
     const at=point(p)
     const own=me.moveCells && me.cells.some(c=>hitTest.isPointInPath(hex(...c),...at))
@@ -3125,7 +3160,7 @@ canvas.onwheel=e=>{
     e.preventDefault()
     if(world) zoom(xy(e),xy(e),view.z*Math.exp(-e.deltaY*.0017))
 }
-window.onkeydown=e=>{if(e.key==="Escape" && !board?.redirect){if(!menu && !target) selectToken(null);closeMenu();input.blur()}}
+window.onkeydown=e=>{if(e.key==="Escape" && !(board?.redirect && board.reaction===me?.id)){if(!menu && !target) selectToken(null);closeMenu();input.blur()}}
 window.onresize=resize
 resize()
 function joinTable(){
