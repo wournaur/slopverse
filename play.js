@@ -2935,7 +2935,8 @@ function volleyballPose(ball,now,{ease,launch,frames=48}){
     let scale=returning?1:easeOutBack(age/launch.pop,launch.overshoot)
     if(lob){
         const rise=1-(1-flight)**3
-        const peak=ball.kind==="serve_sky"?launch.skyPeak:launch.peak
+        const height=clamp((ball.momentum-2)/5,0,1)
+        const peak=launch.peak+(launch.skyPeak-launch.peak)*height
         scale+=(peak-1)*rise*(1-fraction*fraction)
     }else if(ball.kind==="dump" && ball.roll!=null){
         scale+=.5*(launch.peak-1)*(1-(1-flight)**3)*(1-fraction*fraction)
