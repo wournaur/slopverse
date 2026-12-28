@@ -89,6 +89,7 @@ function selectToken(id){
 }
 let aimPoints=[], reactionStart=0, countdownStart=0
 function closeMenu() {
+    queuedStep=null
     aimPoints=[]
     if(menu) labelStarted=performance.now()
     menu = target = null
@@ -317,17 +318,34 @@ function connect() {
         reconnect=setTimeout(connect,2500)
     }
 }
+function movementAction(kind){
+    return kind==="move" || kind==="hold" || kind==="dive" || kind==="jump_spike"
+}
+function movementBusy(){
+    return board.movementLocked??board.busy
+}
+function movingActor(){
+    return board.playerMoves?.some(m=>m.id===me?.id)
+}
 function send(kind, args={}) {
     if (!live || (!playerUnit && kind!=="ooc") || pending || socket.readyState!==1) return
     const nonce = hexBytes(crypto.getRandomValues(new Uint8Array(16)))
     const chat=kind==="chat" || kind==="ooc"
-    if(!chat && board.busy && !(board.reaction===me.id && ["power","block","dump","spike","overpass","set","quickset","return_target"].includes(kind))) return
+    if(!chat && movementAction(kind)){
+        if(movementBusy()) return
+        if(movingActor()){
+            if(kind==="move") queuedStep={id:me.id,x:me.x,y:me.y,args}
+            return
+        }
+    }else if(!chat && board.volleyball && ["serve_normal","serve_float","serve_jump","serve_sky"].includes(kind)){
+        if(movementBusy() || movingActor()) return
+    }else if(!chat && board.busy && !(board.reaction===me.id && ["power","block","dump","spike","overpass","set","quickset","return_target"].includes(kind))) return
     const text = JSON.stringify({kind,...args,actor:chat?speakerUnit()?.id:me.id,playerName:playerUnit?undefined:playerName,ticket,client,nonce,session:board.session,revision:board.revision})
     if(new TextEncoder().encode(text).length > 2000) return notice("Message too long for this table.")
-    pending = {nonce,chat,actor:me?.id,at:Date.now(),kind:args.key==="dash"?"dash":kind}
+    pending = {nonce,chat,actor:me?.id,at:Date.now(),serveAim:args.key==="aim",kind:args.key==="dash"?"dash":kind}
     socket.send(text)
     if(chat) stopTyping()
-    else closeMenu()
+    else if(kind!=="move") closeMenu()
     status(true)
 }
 setInterval(()=>{
@@ -992,6 +1010,7 @@ function update(next,actor) {
         JSON.stringify(next[key])!==JSON.stringify(previous[key])) ||
         (JSON.stringify(next.patches)!==JSON.stringify(previous.patches) && !onlyMyceliumGrew(previous,next) && !paintBloomChanges(previous,next))) groundLayer=null
     syncVolleyball(next,previous,mapChanged,performance.now())
+    syncPlayerSteps(next,mapChanged,performance.now())
     board=next
     if(board.setFade){
         if(!previous?.setFade){
@@ -1007,8 +1026,9 @@ function update(next,actor) {
         }
     }
     drawSetFade(performance.now())
-    const redLaunch=board.redAI && board.ball && board.units.some(u=>u.id===board.ball.server && u.volleyballTeam==="volleyball_red")
-    if(board.volleyball && (!!board.ball!==!!previous?.ball) && ((menu && !redLaunch) || aimingServe() || target==="dive")) closeMenu()
+    const aiLaunch=board.volleyball && board.ball && (board.redAI || board.blueAI) && board.units.some(u=>
+        u.id===board.ball.server && (u.volleyballTeam==="volleyball_red"?board.redAI:board.blueAI))
+    if(board.volleyball && (!!board.ball!==!!previous?.ball) && ((menu && !aiLaunch) || aimingServe() || aimingLeap())) closeMenu()
     if(board.reaction==null) normalUnits=board.units
     else if(mapChanged) normalUnits=[]
     if(fresh && !actor) seatMessage("spectate")
@@ -1075,7 +1095,7 @@ function update(next,actor) {
                 (previous.reaction===previousActor?.id || board.reaction===me?.id)
             if(lostActor || reactionChanged) closeMenu()
             else if(menu) refreshWheel()
-            else if(!board.busy && !validAim()) closeMenu()
+            else if(!(movementAction(target)?movementBusy():board.busy) && !validAim()) closeMenu()
         }
         for(const u of board.units){
             const old=previous.units.find(v=>v.id===u.id)
@@ -1104,11 +1124,11 @@ function update(next,actor) {
         }
         if(previous.attack && !next.attack) animation=null
         const jumpStep=next.ball?.runFrom && next.ball.started!==previous.ball?.started && moved?.id===next.ball.server
-        if(moved && !next.setFade && !next.volleyMove && moved.id!==next.redMove?.id && !jumpStep && !swaps.some(s=>s.id===moved.id) && !next.grapples?.some(g=>g.id===moved.id && g.kind==="drag")){
+        if(moved && !playerSteps.has(moved.id) && !next.setFade && !next.volleyMove && moved.id!==next.redMove?.id && !jumpStep && !swaps.some(s=>s.id===moved.id) && !next.grapples?.some(g=>g.id===moved.id && g.kind==="drag")){
             const old=previous.units.find(v=>v.id===moved.id)
             animation={id:moved.id,from:pos(old),fromCell:[old.x,old.y],at:performance.now()}
         }
-        if(next.bump && !next.volleyMove && !previous.bump) animation={...next.bump,at:performance.now()}
+        if(next.bump && !playerSteps.has(next.bump.id) && !next.volleyMove && !previous.bump) animation={...next.bump,at:performance.now()}
         if(next.attack && (!previous.attack || next.attack.started!==previous.attack.started)){
             animation={...next.attack,at:performance.now()-(next.attack.beam && next.attack.travel===0 ? 1000*(next.attack.windup+next.attack.charge) : 0)}
         }
@@ -1118,12 +1138,20 @@ function update(next,actor) {
     const reply=board.replies.find(([id])=>id===pending?.nonce)
     if(reply){
         if(!reply[1]) notice("Action declined. Check your turn and range.")
+        else if(pending.serveAim && board.shotClock?.id===me?.id && me && !board.setFade) aim(pending.kind)
         else if(pending.chat) input.value=""
         else if(pending.kind==="prone" && !board.busy) reopen=true
-        if(pending.kind==="move" || (reply[1] && pending.kind==="dash")) resumeMove=pending.actor
+        if(reply[1] && pending.kind==="dash") resumeMove=pending.actor
         pending=null
     }
-    if(resumeMove!=null && !board.busy) {
+    if(queuedStep && (movementBusy() || target!=="move" || me?.id!==queuedStep.id)) queuedStep=null
+    if(queuedStep && !movingActor() && !pending){
+        const {x,y,args}=queuedStep
+        queuedStep=null
+        if(me.x===x && me.y===y &&
+            me.moves.some(c=>c[0]===args.x && c[1]===args.y)) send("move",args)
+    }
+    if(resumeMove!=null && !movementBusy()) {
         if(me?.id===resumeMove && me.hp>0 && me.moves.length) aim("move")
         resumeMove=null
     }
@@ -1157,7 +1185,7 @@ function update(next,actor) {
         }else if(board.redirect){
             if(target!=="deflect_projectile" && !pending) aim("deflect_projectile")
         }else if(!reactionWheelOpen() && aimOption()?.menu!=="reaction" && !pending) wheel("reaction")
-    }else if(board.volleyball && me?.canHold && !board.busy && !redLaunch && (fresh || !previousActor?.canHold)){
+    }else if(board.volleyball && me?.canHold && !menu && !target && !board.busy && !aiLaunch && (fresh || !previousActor?.canHold)){
         wheel("volleyball_move")
     }else if(reopen) wheel("main")
     $("spectator").hidden=!!playerUnit
@@ -1165,13 +1193,15 @@ function update(next,actor) {
     if(playerUnit) showActor(fresh || previousActor?.id!==me.id)
     else speakerMenu(false)
     showSpeaker()
-    $("round").textContent=board.volleyball?"Set "+board.volleyballSet:"Round "+board.round
+    $("round").textContent=board.volleyball?"Rally "+board.volleyballSet:"Round "+board.round
     const order=$("initiative")
     order.replaceChildren()
     order.classList.toggle("volleyball",!!board.volleyball)
     if(board.volleyball){
-        for(const group of ["volleyball_red","volleyball_blue"]){
-            if(group==="volleyball_blue") order.append(node("span",board.volleyballScores.join(" - ")))
+        const sides=board.volleyballOrder || [0,1]
+        for(const side of sides){
+            const group=side===0?"volleyball_red":"volleyball_blue"
+            if(side===sides[1]) order.append(node("span",sides.map(i=>board.volleyballScores[i]).join(" - ")))
             for(const u of board.units){
                 if(u.volleyballTeam!==group) continue
                 const slot=node("div")
@@ -2234,7 +2264,7 @@ function drawActionFloater(ctx,time,bounds,f,level){
     }
     ctx.restore()
 }
-let resumeMove=null, frame=0, floatersDirty=false
+let queuedStep=null, resumeMove=null, frame=0, floatersDirty=false
 let effectTimer=0, effectDelay=Infinity
 function redrawAfter(seconds){
     if(seconds<=0) return redraw()
@@ -2398,7 +2428,7 @@ function drawUnitToken(u,p,portrait,radius,time,elapsed,shadow=false){
             -spinWindupAngle+(360+spinWindupAngle)*easeOutBack(t/spinTime,1)
         ctx.rotate(angle*rad)
     }
-    const lift=volley?.redMove?.id===u.id?volley.redPose[1]:volley?.move?.id===u.id?volley.pose[1]:1
+    const lift=playerSteps.get(u.id)?.pose?.[1]??(volley?.redMove?.id===u.id?volley.redPose[1]:volley?.move?.id===u.id?volley.pose[1]:1)
     ctx.scale(radius/20*lift,radius/20*squish*lift)
     if(sporeClouds.length){
         const slam=sporeClouds.findLast(c=>c.id===u.id && board.sporeEffects?.[c.kind]?.squash)
@@ -2626,14 +2656,14 @@ function fillMoveMarkers(markers){
     }
 }
 function drawMoveMarkers(giganticCells){
-    if(target!=="move" && target!=="dive") return
-    const key=target==="dive"?me.diveCells:me
+    if(target!=="move" && !aimingLeap()) return
+    const key=aimingLeap()?me.diveCells:me
     const cached=moveMarkerCache.get(key)
     if(cached && cached.layered===!!giganticCells){
         fillMoveMarkers(cached.markers)
         return cached.foregroundMarkers
     }
-    const cells=target==="dive" ? me.diveCells : me.moveCells ? me.moveCells.flat() : me.moves
+    const cells=aimingLeap() ? me.diveCells : me.moveCells ? me.moveCells.flat() : me.moves
     const normal=me.moveUsesKi?"#ffd700be":"#2ecc71be"
     const markers=new Map()
     let foregroundMarkers
@@ -2654,14 +2684,17 @@ function drawAimPoints(){
     })
 }
 function drawReactionTimer(time){
-    if(board.reaction==null || board.redirect || board.returnTiles?.length || hiddenTokens.has(board.reaction)) return
-    const reactor=board.units.find(u=>u.id===board.reaction)
+    const id=board.shotClock?.id??board.reaction
+    if(id==null || board.redirect || hiddenTokens.has(id)) return
+    const reactor=board.units.find(u=>u.id===id)
     if(!reactor) return
     const [x,y]=pos(reactor)
-    const remaining=clamp(board.reactionTime-(time-countdownStart)/1000,0,board.reactionTime)
-    const frac=remaining/board.reactionTime
-    const aiming=reactor.id===me?.id && !!target
-    const compact=!aiming && (reactor.id!==me?.id || !reactionWheelOpen())
+    const started=board.shotClock?volley.offset+board.shotClock.started*1000:countdownStart
+    const duration=board.shotClock?.duration??board.reactionTime
+    const remaining=clamp(duration-(time-started)/1000,0,duration)
+    const frac=remaining/duration
+    const aiming=!board.shotClock && reactor.id===me?.id && !!target
+    const compact=!!board.shotClock || (!aiming && (reactor.id!==me?.id || !reactionWheelOpen()))
     const touch=mobile(), gap=touch?10:8
     const outer=wheelRadius()+gap
     let radius, thickness, size
@@ -2719,6 +2752,31 @@ function drawWindup(start,end,boltPath,progress){
     ctx.beginPath();ctx.moveTo(...start);ctx.lineTo(...end);ctx.stroke()
 }
 let volley=null
+const playerSteps=new Map()
+function syncPlayerSteps(next,fresh,time){
+    if(fresh || next.setFade) playerSteps.clear()
+    if(next.setFade) return
+    for(const id of playerSteps.keys()) if(!next.playerMoves?.some(m=>m.id===id)) playerSteps.delete(id)
+    for(const move of next.playerMoves??[]){
+        if(!move.bump && next.grapples?.some(g=>g.id===move.id && g.kind==="drag")){
+            playerSteps.delete(move.id)
+            continue
+        }
+        const elapsed=Math.max(0,next.moveClock-move.started)
+        playerSteps.set(move.id,{...move,at:time-elapsed*1000})
+    }
+}
+function updatePlayerSteps(time,gameNow){
+    for(const [id,move] of playerSteps){
+        const now=volley?gameNow:board.reaction!=null?board.moveClock:move.started+(time-move.at)/1000
+        if(now>=move.started+move.duration){
+            playerSteps.delete(id)
+            continue
+        }
+        move.pose=volleyMovePose(move,move.bump,now,board.moveEase)
+        if(board.reaction==null) redraw()
+    }
+}
 function syncVolleyball(next,previous,fresh,time){
     if(!next.volleyball){
         volley=null
@@ -2746,7 +2804,7 @@ function syncVolleyball(next,previous,fresh,time){
     }
     if(next.setFade) volley.fadeAt=time
     if(next.redMove) volley.redMove=next.redMove
-    if(next.volleyMove){
+    if(next.volleyMove && !next.playerMoves){
         volley.move=next.volleyMove
         volley.bump=next.bump
     }
@@ -2771,6 +2829,18 @@ function servePosition(p,time){
     const {launch:a}=board.servePreview
     const ball=board.ball
     const age=volleyTime(time)-ball.started
+    if(ball.centerTime!=null){
+        const center=ball.centerTime
+        const duration=ball.kind==="set" || ball.kind==="overpass"?a.rise:a.flight
+        if(age<=0 || age>=duration) return p
+        const delta=ball.origin.map((v,i)=>v-ball.start[i])
+        const progress=(age-center)/(duration-center)
+        const offset=age<center ? -a.pull*.45*Math.sin(Math.PI*age/center) :
+            progress<.3 ? a.travel*Math.sin(Math.PI*.5*progress/.3) :
+            a.travel*(1-easeOutBack((progress-.3)/.7,a.overshoot))
+        const scale=offset/Math.max(Math.hypot(...delta),a.travel*2)
+        return p.map((v,i)=>v+delta[i]*scale)
+    }
     if(ball.runFrom){
         if(age>=ball.strike+a.retract) return p
         const plant=ball.strike-a.charge
@@ -2779,7 +2849,7 @@ function servePosition(p,time){
             a.travel*(1-easeOutBack((age-ball.strike)/a.retract,a.overshoot))
         return ball.runFrom.map((v,i)=>v+(ball.start[i]-v)*run**2+ball.direction[i]*offset)
     }
-    const delay=board.ball.tossDelay?0:a.delay
+    const delay=ball.swingDelay??(ball.tossDelay?0:a.delay)
     const t=age-delay-a.windup
     if(t<=-a.windup || t>=a.charge+a.retract) return p
     const offset=t<0 ? -a.pull*(1-(-t/a.windup)**3) :
@@ -2792,7 +2862,7 @@ function drawVolleyball(time){
     if(!ball) return
     const {image,size,launch,frames=48}=board.servePreview
     const now=volleyTime(time)
-    if(ball.impactAt!=null && now>=ball.impactAt+launch.netGrow+launch.netShrink){
+    if(ball.impactAt!=null && now>=ball.impactAt+(ball.aftermath??(launch.netGrow+launch.netShrink))){
         volley.ball=null
         return
     }
@@ -2839,15 +2909,23 @@ function volleyballCount(ball,now){
 function volleyballPose(ball,now,{ease,launch,frames=48}){
     const progress=ball.stepStarted==null?1:clamp((now-ball.stepStarted)/ball.duration,0,1)
     const toss=ball.kind==="overpass" || ball.kind==="set"
+    const lob=toss || ball.kind==="serve_sky"
     const returning=ball.kind==="block" || ball.kind==="dump" || ball.kind==="quickset" || toss
-    const remaining=toss?1-progress*progress*(3-2*progress):(1-progress)**ease
+    const remaining=lob?1-progress*progress*(3-2*progress):(1-progress)**ease
     const fraction=(ball.steps-remaining)/ball.momentum
     const age=Math.max(0,now-ball.started-(ball.tossDelay??0))
-    const contact=returning?0:ball.runFrom?launch.jumpContact:launch.contact
-    const flight=toss?1:clamp((age-contact)/launch.flight,0,1)
+    const contact=returning?(ball.centerTime??0):ball.runFrom?launch.jumpContact:launch.contact
+    const duration=(lob?launch.rise:launch.flight)-(ball.centerTime??0)
+    const flight=toss && !contact?1:clamp((age-contact)/duration,0,1)
     const impact=ball.impactAt!=null && now>=ball.impactAt
     let [x,y]=impact ? (ball.netPoint??ball.destination) : ball.origin.map((v,i)=>flight<1 ? v+(ball.start[i]-v)*(1-flight)**ease : v+(ball.destination[i]-v)*fraction)
-    if(ball.swerve && flight>=1 && !impact){
+    if(ball.missSwerve!=null && !impact){
+        const p=clamp((age-contact)/(ball.impactAt-ball.started-contact),0,1)
+        const end=ball.netPoint??ball.destination
+        const drift=ball.missSwerve*Math.sin(Math.PI*p)*Math.sin(2*Math.PI*p)
+        x=ball.start[0]+(end[0]-ball.start[0])*p-ball.direction[1]*drift
+        y=ball.start[1]+(end[1]-ball.start[1])*p+ball.direction[0]*drift
+    }else if(ball.swerve && flight>=1 && !impact){
         const [previous,current]=ball.swerve
         const blend=progress*progress*(3-2*progress)
         const offset=previous+(current-previous)*blend
@@ -2855,9 +2933,19 @@ function volleyballPose(ball,now,{ease,launch,frames=48}){
         y+=ball.direction[0]*offset
     }
     let scale=returning?1:easeOutBack(age/launch.pop,launch.overshoot)
-    if(toss){
-        const rise=1-(1-Math.min(1,age/launch.rise))**3
-        scale+=(launch.peak-1)*rise*(1-fraction*fraction)
+    if(lob){
+        const rise=1-(1-flight)**3
+        const peak=ball.kind==="serve_sky"?launch.skyPeak:launch.peak
+        scale+=(peak-1)*rise*(1-fraction*fraction)
+    }else if(ball.kind==="dump" && ball.roll!=null){
+        scale+=.5*(launch.peak-1)*(1-(1-flight)**3)*(1-fraction*fraction)
+    }
+    if(ball.kind==="serve_normal" && !ball.tossDelay && !impact){
+        const travel=1-(1-flight)**ease
+        const p=ball.roll!=null?(travel+fraction*ball.momentum)/(ball.momentum+1):travel
+        const arc=4*p*(1-p)
+        y-=launch.normalLift*arc
+        scale+=.2*arc
     }
     if(ball.pickup && age<contact && !impact){
         const p=age/contact
@@ -2873,21 +2961,35 @@ function volleyballPose(ball,now,{ease,launch,frames=48}){
         y=ball.runFrom[1]+(ball.start[1]-ball.runFrom[1])*reach
         scale*=1+p*(1-p)
     }
-    if(impact){
+    let spin=Math.floor(age*frames/ball.spin)%frames
+    if(impact && ball.rollTo){
+        const t=now-ball.impactAt
+        const fall=clamp(t/launch.drop,0,1)
+        const roll=clamp((t-launch.drop)/launch.rollTime,0,1)
+        const travel=roll*(2-roll)
+        x=ball.start[0]+(ball.rollTo[0]-ball.start[0])*travel
+        y=ball.start[1]+(ball.rollTo[1]-ball.start[1])*travel+launch.ballSize*.65*fall**2*(1-travel)
+        spin=Math.floor((age-t)/ball.spin*frames+travel*frames*.5)%frames
+        scale=1-.25*fall**2
+    }else if(impact && ball.bounceTo){
+        const p=clamp((now-ball.impactAt)/ball.aftermath,0,1)
+        const hop=Math.abs(Math.sin(3*Math.PI*p))*(1-p)
+        x=ball.destination[0]+(ball.bounceTo[0]-ball.destination[0])*p
+        y=ball.destination[1]+(ball.bounceTo[1]-ball.destination[1])*p-launch.ballSize*hop
+        scale=1+.3*hop
+    }else if(impact){
         const t=now-ball.impactAt
         const p=clamp((t-launch.netGrow)/launch.netShrink,0,1)
         scale=t<launch.netGrow ? 1+(launch.netPeak-1)*(1-(1-t/launch.netGrow)**2) : launch.netPeak*(1-p*p*(3-2*p))
     }
-    let stretch=1
-    if((ball.kind==="serve_jump" || ball.kind==="spike" || ball.kind==="quickset") && !ball.tossDelay){
-        const start=ball.stepStarted??(ball.started+contact)
-        const end=Math.min(start+(ball.stepStarted==null?launch.flight:ball.duration),ball.impactAt??Infinity)
-        if(now>start && now<end){
-            const p=(now-start)/(end-start)
+    let stretch=impact && ball.bounceTo?1+launch.stretch:1
+    if(!ball.rollTo && (ball.kind==="serve_jump" || ball.kind==="spike" || ball.kind==="quickset") && !ball.tossDelay){
+        const start=ball.started+contact
+        if(now>start && !impact){
+            const p=Math.min(.25,(now-start)/Math.min(launch.flight,(ball.impactAt??Infinity)-start))
             stretch=1+launch.stretch*(256/27)*p*(1-p)**3
         }
     }
-    const spin=Math.floor(age*frames/ball.spin)%frames
     return {x,y,spin,scale,stretch}
 }
 function drawSetFade(time){
@@ -2921,7 +3023,7 @@ function draw(time){
     ctx.scale(view.z,view.z)
     const sight=playerUnit?.sightRadius
     const cropSight=sight!=null && 2*sight*view.z<Math.min(width,height) &&
-        (!sight || (animation?.id!==playerUnit.id && !formAnimations.has(playerUnit.id) && !grappleAnimations.has(playerUnit.id)))
+        (!sight || (animation?.id!==playerUnit.id && !playerSteps.has(playerUnit.id) && !formAnimations.has(playerUnit.id) && !grappleAnimations.has(playerUnit.id)))
     if(cropSight){
         const [x,y]=pos(playerUnit), pad=sight ? sight+12 : 0
         ctx.save()
@@ -2965,6 +3067,7 @@ function draw(time){
     const labels=[]
     const hitTime=board.reaction!=null?reactionStart:time
     const gameNow=volley?volleyTime(time):0
+    updatePlayerSteps(time,gameNow)
     if(volley && board.reaction!=null && gameNow<board.ballClock) redraw()
     if(volley?.redMove && gameNow>=volley.redMove.started+volley.redMove.duration) volley.redMove=null
     if(volley?.redMove){
@@ -2977,8 +3080,8 @@ function draw(time){
         if(board.reaction==null) redraw()
     }
     for(const u of board.units){
-        let p=volley?.redMove?.id===u.id?volley.redPose[0]:volley?.move?.id===u.id?volley.pose[0]:pos(u)
-        if(board.ball?.server===u.id && (board.ball.kind.startsWith("serve_") || board.ball.kind==="spike") && !board.ball.steps) p=servePosition(p,time)
+        let p=playerSteps.get(u.id)?.pose?.[0]??(volley?.redMove?.id===u.id?volley.redPose[0]:volley?.move?.id===u.id?volley.pose[0]:pos(u))
+        if(board.ball?.server===u.id && !board.ball.steps && (board.ball.centerTime!=null || board.ball.kind.startsWith("serve_") || board.ball.kind==="spike")) p=servePosition(p,time)
         let leavingGiant=false
         const shadow=hiddenTokens.has(u.id) && u.hp>0 && !u.exploded && (board.attack?.id===u.id || whipCaster(u))
         if(hiddenTokens.has(u.id) && !shadow){
@@ -3171,7 +3274,7 @@ function draw(time){
     for(const pose of silhouettes) drawUnitToken(...pose,time,elapsed,true)
     drawWhips(elapsed,tokenBounds)
     if(!ownGuides) drawAimPoints()
-    const ownTimer=sight!=null && board.reaction===playerUnit.id
+    const ownTimer=sight!=null && (board.shotClock?.id??board.reaction)===playerUnit.id
     if(!ownTimer) drawReactionTimer(time)
     drawGazeHighlight()
     if(activeVfx) drawVfx(time)
@@ -3307,12 +3410,15 @@ function wheelOptions(){
     return me
 }
 function aimingServe(){
-    return target==="serve_normal" || target==="serve_float" || target==="serve_jump"
+    return target==="serve_normal" || target==="serve_float" || target==="serve_jump" || target==="serve_sky"
+}
+function aimingLeap(){
+    return target==="dive" || target==="jump_spike"
 }
 function validAim(){
     if(target==="return_target") return board.reaction===me.id && !!board.returnTiles?.length
     if(aimingServe()) return board.volleyball && (target==="serve_jump"?me.canJumpServe:me.canServe)
-    if(target==="dive") return !!me.diveCells?.length
+    if(aimingLeap()) return !!me.diveCells?.length && (target==="dive" || me.canJumpSpike)
     if(target==="move") return me.moves.length>0
     const option=aimOption()
     if(!option || option.enabled===false || option.ready===false) return false
@@ -3334,19 +3440,21 @@ function volleyballButtons(){
         choices.push(["Set",()=>send("set"),board.canSet],["Quickset",()=>send("quickset"),board.canQuickset])
         return choices
     }
-    if(menu==="actions") return [["Cancel",()=>wheel("main"),true],["Serve",()=>wheel("serve"),me.canServe]]
-    if(menu==="serve") return [["Cancel",()=>wheel("actions"),true],["Normal",()=>aim("serve_normal"),me.canServe],["Float",()=>aim("serve_float"),me.canServe],["Jump",()=>aim("serve_jump"),me.canJumpServe]]
+    if(menu==="serve") return [["Cancel",()=>wheel("main"),true],["Normal",()=>send("serve_normal",{key:"aim"}),me.canServe],["Float",()=>send("serve_float",{key:"aim"}),me.canServe],["Jump",()=>send("serve_jump",{key:"aim"}),me.canJumpServe],["Sky Ball",()=>send("serve_sky",{key:"aim"}),me.canServe]]
     if(menu==="volleyball_move" || me.movementOnly) return [
         ...me.movementOnly?[]:[["Cancel",()=>wheel("main"),true]],
         ["Reposition",()=>aim("move"),!!me.moves.length,board.freeMovement?null:"("+me.speed+"ft)"],
         ...(board.ball?[
             ["Hold",()=>send("hold"),me.canHold],
-            ["Dive",()=>aim("dive"),!!me.diveCells.length]
+            ["Dive",()=>aim("dive"),!!me.diveCells.length],
+            ["Jump Spike",()=>aim("jump_spike"),me.canJumpSpike && !!me.diveCells.length]
         ]:[])
     ]
-    return [["Action",()=>wheel("actions"),!board.ball && me.canServe!=null],["Move",()=>wheel("volleyball_move"),true]]
+    return [["Serve",()=>wheel("serve"),!!me.canServe],
+        board.ball?["Move",()=>wheel("volleyball_move"),true]:["Move",()=>aim("move"),!!me.moves.length]]
 }
-function combatButtons(turn){
+function combatButtons(turn,which=menu){
+    const menu=which
     const action=turn && me.action
     const {powers=[],attackPages}=wheelOptions()
     const group=name=>powers.filter(p=>p.menu===name).map(p=>[p.name,()=>p.aim?aim(p.key):send("power",{key:p.key}),p.enabled!==false,null,p.active])
@@ -3437,7 +3545,7 @@ function aimOption(){
 }
 function cancelAim(){
     if((board.redirect || board.returnTiles?.length) && board.reaction===me.id) return
-    if(board.volleyball && (target==="move" || target==="dive")) return wheel("volleyball_move")
+    if(board.volleyball && board.ball && (target==="move" || aimingLeap())) return wheel("volleyball_move")
     if(target) wheel(aimingServe()?"serve":target==="move"?"main":wheelOptions().attackPages?.[target]??aimOption()?.menu??"attacks")
     else closeMenu()
 }
@@ -3456,7 +3564,7 @@ function tap(p){
         return
     }
     if(board.reaction===me.id && aimOption()?.menu!=="reaction") return
-    if(board.busy && target && board.reaction!==me.id) return
+    if(target && (movementAction(target) || aimingServe()?movementBusy():board.busy) && board.reaction!==me.id) return
     input.blur()
     const at=point(p)
     const own=me.moveCells && me.cells.some(c=>hitTest.isPointInPath(hex(...c),...at))
@@ -3474,10 +3582,10 @@ function tap(p){
         send(target,{x:cell[0],y:cell[1]})
         return
     }
-    if(target==="dive"){
+    if(aimingLeap()){
         const cell=me.diveCells.find(([x,y])=>hitTest.isPointInPath(hex(x,y),...at))
         if(!cell) return cancelAim()
-        send("dive",{x:cell[0],y:cell[1]})
+        send(target,{x:cell[0],y:cell[1]})
         return
     }
     if(target==="move"){
@@ -3563,7 +3671,47 @@ canvas.onwheel=e=>{
     e.preventDefault()
     if(world) zoom(xy(e),xy(e),view.z*Math.exp(-e.deltaY*.0017))
 }
-window.onkeydown=e=>{if(e.key==="Escape" && !((board?.redirect || board?.returnTiles?.length) && board.reaction===me?.id)){if(!menu && !target) selectToken(null);closeMenu();input.blur()}}
+window.onkeydown=e=>{
+    if(e.defaultPrevented || e.isComposing) return
+    if(e.key==="Escape"){
+        if((board?.redirect || board?.returnTiles?.length) && board.reaction===me?.id) return
+        if(!menu && !target) selectToken(null)
+        closeMenu()
+        input.blur()
+        return
+    }
+    if(!live || !board || e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey ||
+       e.target.isContentEditable || e.target.matches?.("input,textarea,select")) return
+    if(e.key==="Enter"){
+        e.preventDefault()
+        toggleChat(true)
+        input.focus()
+        return
+    }
+    if(e.key==="`"){
+        e.preventDefault()
+        if(panel.open) dismissSheet()
+        else $("profile").click()
+        return
+    }
+    if(panel.open || !me?.hp || pending || movementBusy() || board.reaction!=null) return
+    const key=e.key.toLowerCase()
+    const label={m:"Move",a:"Action",b:"Bonus Action",s:"Special",e:"End Turn"}[key]
+    if(!label) return
+    if(board.volleyball){
+        if(key==="m" && me.moves.length){
+            selectToken(me.id)
+            aim("move")
+        }else if(key==="a" && me.canServe) wheel("serve")
+        return
+    }
+    const turn=(me.initiativeLeader??me.summoner??me.id)===board.turn
+    const button=combatButtons(turn,"main").find(([name])=>name===label)
+    if(!button?.[2] || (key==="e" && board.busy)) return
+    e.preventDefault()
+    selectToken(me.id)
+    button[1]()
+}
 window.onresize=resize
 resize()
 function joinTable(){

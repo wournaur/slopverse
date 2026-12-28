@@ -42,12 +42,10 @@ header{height:var(--bar);padding:0 30px;justify-content:space-between;background
 #initiative img{width:100%}
 #initiative.volleyball div{opacity:1}
 #initiative.volleyball span{white-space:nowrap;font-size:20px;font-variant-numeric:tabular-nums}
-@media(max-width:1300px){
-header:has(.volleyball) #profile{max-width:calc(50vw - 205px)}
+header:has(.volleyball) #profile{max-width:calc(50vw - 265px)}
 header:has(.volleyball) #profile>div{min-width:0}
 header:has(.volleyball) #name{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 header:has(.volleyball) :is(#health,#spellPoints,#eyeStrain){max-width:100%}
-}
 
 #initiative b{position:absolute;right:-6px;bottom:-2px;background:#242e3b;border-radius:6px;font-size:12px;padding:1px 4px}
 #network i{background:#e9bb6a;height:8px;width:8px;border-radius:50%;margin-right:9px}
@@ -149,7 +147,7 @@ form button{background:#326365;padding:0 11px;border-radius:10px}
 .line.ooc small{color:var(--accent)}
 .line.ooc p,#compose.ooc input{background:#1b353a}
 #compose.ooc #speaker{border-color:var(--accent)}
-#setFade{position:fixed;inset:0;z-index:6;background:black}
+#setFade{position:absolute;inset:0;background:black;pointer-events:none}
 #wheel{position:absolute;z-index:3;width:0;height:0}
 #wheel button{position:absolute;left:0;top:0;transform:translate(-50%,-50%);color:#f6f8ff}
 #wheel .sector{padding:0;background:#1c2232cd;font-weight:400}
@@ -201,10 +199,10 @@ header{padding:0 12px}
 #round{font-size:10px}
 #initiative div{width:28px;height:28px}
 #initiative.volleyball{gap:3px}
-#initiative.volleyball div{width:min(6vw,28px);height:min(6vw,28px)}
+#initiative.volleyball div{width:min(4vw,24px);height:min(4vw,24px)}
 #initiative.volleyball span{font-size:14px}
-header:has(.volleyball) #profile{max-width:calc(100vw - min(36vw,168px) - 100px)}
-header:has(.volleyball) :is(#health,#spellPoints,#eyeStrain){width:calc(100vw - min(36vw,168px) - 145px)}
+header:has(.volleyball) #profile{max-width:calc(100vw - min(32vw,192px) - 120px)}
+header:has(.volleyball) :is(#health,#spellPoints,#eyeStrain){width:calc(100vw - min(32vw,192px) - 165px)}
 #status{display:none}
 #network i{margin:0}
 #chat{z-index:4}
