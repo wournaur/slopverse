@@ -321,7 +321,7 @@ function send(kind, args={}) {
     if (!live || (!playerUnit && kind!=="ooc") || pending || socket.readyState!==1) return
     const nonce = hexBytes(crypto.getRandomValues(new Uint8Array(16)))
     const chat=kind==="chat" || kind==="ooc"
-    if(!chat && board.busy && !(board.reaction===me.id && kind==="power")) return
+    if(!chat && board.busy && !(board.reaction===me.id && ["power","block","dump","spike","overpass","set","quickset","return_target"].includes(kind))) return
     const text = JSON.stringify({kind,...args,actor:chat?speakerUnit()?.id:me.id,playerName:playerUnit?undefined:playerName,ticket,client,nonce,session:board.session,revision:board.revision})
     if(new TextEncoder().encode(text).length > 2000) return notice("Message too long for this table.")
     pending = {nonce,chat,actor:me?.id,at:Date.now(),kind:args.key==="dash"?"dash":kind}
@@ -627,6 +627,15 @@ function formPose(u,time){
 const proneAnimations=new Map()
 const proneHeight=0.5, proneDuration=400, proneOvershoot=2
 function proneScale(u,time){
+    if(board.volleyProne){
+        const {proneHeight,proneTime,proneOvershoot}=board.servePreview
+        const end=u.prone?proneHeight:1
+        const pose=board.volleyProne.find(p=>p.id===u.id)
+        if(!pose) return end
+        const progress=(volleyTime(time)-pose.started)/proneTime
+        if(progress<1 && board.reaction==null) redraw()
+        return pose.origin+(end-pose.origin)*easeOutBack(progress,proneOvershoot)
+    }
     const a=proneAnimations.get(u.id)
     const end=u.prone?proneHeight:1
     if(!a) return end
@@ -798,21 +807,21 @@ panel.oncancel=e=>{e.preventDefault();dismissSheet()}
 panel.onclick=e=>{if(e.target===panel) dismissSheet()}
 const healthDuration=1000, healthOvershoot=1.7
 let health, spellHealth, strainHealth
-function updateBar(state,id,value,max,fresh,label,fill){
-    const reset=fresh || !state || state.id!==id
+function updateBar(state,id,value,max,fresh,label,fill,stamina=false){
+    const reset=fresh || !state || state.id!==id || state.stamina!==stamina
     if(!reset && state.target===value && state.max===max) return state
     if(state) cancelAnimationFrame(state.frame)
     const from=reset?value:state.value
     const start=performance.now()
-    state={id,target:value,max}
+    state={id,target:value,max,stamina}
     function paint(now){
         const progress=(now-start)/healthDuration
         state.value=clamp(from+(value-from)*easeOutBack(progress,healthOvershoot),0,max)
-        const shown=Math.round(state.value), ratio=shown/max
+        const shown=Math.round(state.value), ratio=shown/Math.max(1,max)
         if(selectedId===id && !menu) redraw()
         label.textContent=shown+" / "+max
-        fill.style.width=100*state.value/max+"%"
-        if(fill.id==="fill") fill.style.background=ratio>=1?resourceColors.hp:ratio<.15?"#d03a3a":ratio<.5?"#d6b824":"#e08226"
+        fill.style.width=100*state.value/Math.max(1,max)+"%"
+        if(fill.id==="fill") fill.style.background=stamina?resourceColors.ki:ratio>=1?resourceColors.hp:ratio<.15?"#d03a3a":ratio<.5?"#d6b824":"#e08226"
         if(from!==value && progress<1) state.frame=requestAnimationFrame(paint)
     }
     paint(start)
@@ -822,7 +831,9 @@ function updateHealth(unit,fresh){
     const {id,hp,max}=unit
     const points=unit.kiEnergy || unit.spellPoints
     $("health").hidden=false
-    health=updateBar(health,id,hp,max,fresh,$("hp"),$("fill"))
+    $("health").setAttribute("aria-label",unit.stamina?"Stamina":"Hit points")
+    const [amount,maximum]=unit.stamina??[hp,max]
+    health=updateBar(health,id,amount,maximum,fresh,$("hp"),$("fill"),!!unit.stamina)
     $("profile").classList.toggle("hasPoints",!!points)
     $("spellPoints").hidden=!points
     if(points){
@@ -980,7 +991,22 @@ function update(next,actor) {
     if(mapChanged || ["palette","marks","colors"].some(key=>
         JSON.stringify(next[key])!==JSON.stringify(previous[key])) ||
         (JSON.stringify(next.patches)!==JSON.stringify(previous.patches) && !onlyMyceliumGrew(previous,next) && !paintBloomChanges(previous,next))) groundLayer=null
+    syncVolleyball(next,previous,mapChanged,performance.now())
     board=next
+    if(board.setFade){
+        if(!previous?.setFade){
+            closeMenu()
+            resumeMove=null
+            animation=null
+        }
+        volley.move=null
+        if(board.setFade.ready){
+            volley.ball=null
+            resultFloaters.clear()
+        }
+    }
+    drawSetFade(performance.now())
+    if(board.volleyball && (!!board.ball!==!!previous?.ball) && (menu || aimingServe() || target==="dive")) closeMenu()
     if(board.reaction==null) normalUnits=board.units
     else if(mapChanged) normalUnits=[]
     if(fresh && !actor) seatMessage("spectate")
@@ -1011,7 +1037,13 @@ function update(next,actor) {
     const results=state=>state.results??(state.result?[state.result]:[])
     for(const event of results(next)){
         if(mapChanged || !results(previous).some(old=>old.id===event.id && old.started===event.started)){
-            resultFloaters.set(event.id,{...event,at:performance.now()})
+            let at=performance.now()
+            if(volley && next.volleySent!=null){
+                at=volley.offset+event.started*1000
+                if(event.id==null && volley.ball?.impactAt!=null) at=volley.at+volley.ball.impactAt*1000
+                if(event.id===next.reaction && next.reaction!=null) at=Math.max(at,volley.at+next.ballClock*1000)
+            }
+            resultFloaters.set(event.id,{...event,at})
         }
     }
     updateSight()
@@ -1052,7 +1084,7 @@ function update(next,actor) {
                 const [portrait,radius]=formPose(old,start)
                 formAnimations.set(u.id,{start,portrait,radius,swap:old.diameter===u.diameter})
             }
-            if(old && old.prone!==u.prone){
+            if(!next.volleyProne && old && old.prone!==u.prone){
                 const start=performance.now()
                 proneAnimations.set(u.id,{start,from:proneScale(old,start)})
             }
@@ -1069,11 +1101,12 @@ function update(next,actor) {
             if(animation?.id===event.id && animation.from) animation=null
         }
         if(previous.attack && !next.attack) animation=null
-        if(moved && !swaps.some(s=>s.id===moved.id) && !next.grapples?.some(g=>g.id===moved.id && g.kind==="drag")){
+        const jumpStep=next.ball?.runFrom && next.ball.started!==previous.ball?.started && moved?.id===next.ball.server
+        if(moved && !next.setFade && !next.volleyMove && !jumpStep && !swaps.some(s=>s.id===moved.id) && !next.grapples?.some(g=>g.id===moved.id && g.kind==="drag")){
             const old=previous.units.find(v=>v.id===moved.id)
             animation={id:moved.id,from:pos(old),fromCell:[old.x,old.y],at:performance.now()}
         }
-        if(next.bump && !previous.bump) animation={...next.bump,at:performance.now()}
+        if(next.bump && !next.volleyMove && !previous.bump) animation={...next.bump,at:performance.now()}
         if(next.attack && (!previous.attack || next.attack.started!==previous.attack.started)){
             animation={...next.attack,at:performance.now()-(next.attack.beam && next.attack.travel===0 ? 1000*(next.attack.windup+next.attack.charge) : 0)}
         }
@@ -1093,9 +1126,12 @@ function update(next,actor) {
         resumeMove=null
     }
     status(true)
-    if(board.reaction!=null && (fresh || previous.reactionStarted!==board.reactionStarted)) countdownStart=performance.now()
+    if(board.reaction!=null && (fresh || previous.reactionStarted!==board.reactionStarted)){
+        countdownStart=volley && board.volleySent!=null?volley.offset+board.reactionStarted*1000:performance.now()
+    }
     if(board.reaction!=null && (fresh || previous.reaction!==board.reaction ||
         (previous.attack?.pausedAt!=null && next.attack?.pausedAt==null))) reactionStart=performance.now()
+    if(board.volleyball && animation?.from && previous?.reaction!=null && board.reaction==null) animation.at+=performance.now()-reactionStart
     if(previous?.reaction!=null && board.reaction==null && animation && !animation.from && next.attack?.started===previous.attack?.started){
         if(previous.attack?.pausedAt!=null) animation.at=performance.now()-previous.attack.pausedAt*1000
         else animation.at+=performance.now()-reactionStart
@@ -1114,23 +1150,41 @@ function update(next,actor) {
     syncGrapples(next,previous,mapChanged)
     updateHits(next,previous,mapChanged)
     if(me && board.reaction===me.id){
-        if(board.redirect){
+        if(board.returnTiles?.length){
+            if(target!=="return_target" && !pending) aim("return_target")
+        }else if(board.redirect){
             if(target!=="deflect_projectile" && !pending) aim("deflect_projectile")
-        }else if(menu!=="reaction" && aimOption()?.menu!=="reaction" && !pending) wheel("reaction")
+        }else if(!reactionWheelOpen() && aimOption()?.menu!=="reaction" && !pending) wheel("reaction")
+    }else if(board.volleyball && me?.canHold && !board.busy && (fresh || !previousActor?.canHold)){
+        wheel("volleyball_move")
     }else if(reopen) wheel("main")
     $("spectator").hidden=!!playerUnit
     $("profile").hidden=!playerUnit
     if(playerUnit) showActor(fresh || previousActor?.id!==me.id)
     else speakerMenu(false)
     showSpeaker()
-    $("round").textContent="Round "+board.round
+    $("round").textContent=board.volleyball?"Set "+board.volleyballSet:"Round "+board.round
     const order=$("initiative")
     order.replaceChildren()
-    for(const u of board.units.filter(u=>u.hp>0 && !u.echo && u.summoner==null && (u.initiativeLeader??u.id)===u.id).sort((a,b)=>b.initiative-a.initiative)){
-        const slot=node("div",null,u.id===board.turn?"turn":"")
-        slot.setAttribute("aria-label",u.name)
-        slot.append(avatar(node("img"),u.portrait),node("b",u.initiative))
-        order.append(slot)
+    order.classList.toggle("volleyball",!!board.volleyball)
+    if(board.volleyball){
+        for(const group of ["volleyball_red","volleyball_blue"]){
+            if(group==="volleyball_blue") order.append(node("span",board.volleyballScores.join(" - ")))
+            for(const u of board.units){
+                if(u.volleyballTeam!==group) continue
+                const slot=node("div")
+                slot.setAttribute("aria-label",u.name)
+                slot.append(avatar(node("img"),u.portrait))
+                order.append(slot)
+            }
+        }
+    }else{
+        for(const u of board.units.filter(u=>u.hp>0 && !u.echo && u.summoner==null && (u.initiativeLeader??u.id)===u.id).sort((a,b)=>b.initiative-a.initiative)){
+            const slot=node("div",null,u.id===board.turn?"turn":"")
+            slot.setAttribute("aria-label",u.name)
+            slot.append(avatar(node("img"),u.portrait),node("b",u.initiative))
+            order.append(slot)
+        }
     }
 
     syncSpeech(next.speech??[])
@@ -1558,6 +1612,10 @@ function buildGroundLayer(){
     ctx.lineWidth=1
     ctx.fillStyle=board.palette ? "rgb("+board.palette.fill.join(",")+")" : "#22262e"
     ctx.fill(world)
+    for(const [color,x,y,w,h] of board.palette?.court??[]){
+        ctx.fillStyle="rgb("+color.join(",")+")"
+        ctx.fillRect(x,y,w,h)
+    }
     ctx.strokeStyle=gridLineColor()
     ctx.stroke(world)
     const patches=Object.values(board.patches??{})
@@ -1586,23 +1644,24 @@ function buildGroundLayer(){
     }
     return layer
 }
+function insideBoard(x,y){
+    if(y<0 || y>=board.rows || x<0 || x>=board.cols) return false
+    const span=board.rowSpans?.[y]
+    return !span || (x>=span[0] && x<=span[1] && (x-span[0])%(span[2]??1)===0)
+}
 function buildBlindGrid(){
     const layer=mapLayer()
     const paint=layer.getContext("2d")
     paint.strokeStyle="#78808e"
     paint.stroke(world)
     const border=new Path2D()
-    const inside=(x,y)=>{
-        const span=board.rowSpans?.[y]
-        return y>=0 && y<board.rows && x>=(span?.[0]??0) && x<=(span?.[1]??board.cols-1)
-    }
     for(let y=0;y<board.rows;y++) for(let x=0;x<board.cols;x++){
-        if(!inside(x,y)) continue
+        if(!insideBoard(x,y)) continue
         const down=y+(x&1)
         const adjacent=[[x+1,down],[x,y+1],[x-1,down],[x-1,down-1],[x,y-1],[x+1,down-1]]
         const [cx,cy]=center(x,y)
         for(let k=0;k<6;k++){
-            if(inside(...adjacent[k])) continue
+            if(insideBoard(...adjacent[k])) continue
             const a=k*Math.PI/3,b=(k+1)*Math.PI/3
             border.moveTo(cx+R*Math.cos(a),cy+R*Math.sin(a))
             border.lineTo(cx+R*Math.cos(b),cy+R*Math.sin(b))
@@ -1621,8 +1680,7 @@ function buildMap(){
     world=new Path2D()
     baseTiles=[]
     for(let x=0;x<board.cols;x++) for(let y=0;y<board.rows;y++){
-        const span=board.rowSpans?.[y]
-        if(span && (x<span[0] || x>span[1])) continue
+        if(!insideBoard(x,y)) continue
         world.addPath(hex(x,y))
         if(board.palette?.image) baseTiles.push([x,y])
     }
@@ -1893,14 +1951,21 @@ function drawTokenInfo(u,p,radius,time,hit,selected){
     const nameY=below ? barY+(barHeight/2+9.5+extra)*scale :
         u.y===board.rows-1 || y+radius+19*zoom>height ? barY-(barHeight/2+9.5)*scale : y+radius+9.5*scale
     const barX=clamp(x,36*scale,width-36*scale)
-    const left=hit?Math.max(0,1-elapsed/flashTime)**3:0
-    const hp=hit ? u.hp+(hit.hp-u.hp)*left : u.id===me?.id && health ? health.value : u.hp
-    const temp=(u.temp??0)*(1-left)+(hit?.temp??0)*left
-    const ratio=clamp(hp/Math.max(1,u.max),0,1)
-    const [color,label]=ratio>=.9999?["#2ecc71","Healthy"]:ratio>.5?["#f1c40f","Injured"]:ratio>.15?["#e67e22","Bloodied"]:["#e74c3c","Critical"]
-    const caption=u.hiddenHp?label:Math.round(hp)+"/"+u.max+(Math.round(temp)?" ("+Math.round(temp)+")":"")
     ctx.save()
-    const bars=[[barY,caption,color,ratio,Math.min(1,temp/u.max)]]
+    const bars=[]
+    if(u.stamina){
+        const [remaining,maximum]=u.stamina
+        const value=u.id===me?.id && health?.stamina ? health.value : remaining
+        bars.push([barY,Math.round(value)+"/"+maximum,resourceColors.ki,value/Math.max(1,maximum),0])
+    }else{
+        const left=hit?Math.max(0,1-elapsed/flashTime)**3:0
+        const hp=hit ? u.hp+(hit.hp-u.hp)*left : u.id===me?.id && health ? health.value : u.hp
+        const temp=(u.temp??0)*(1-left)+(hit?.temp??0)*left
+        const ratio=clamp(hp/Math.max(1,u.max),0,1)
+        const [color,label]=ratio>=.9999?["#2ecc71","Healthy"]:ratio>.5?["#f1c40f","Injured"]:ratio>.15?["#e67e22","Bloodied"]:["#e74c3c","Critical"]
+        const caption=u.hiddenHp?label:Math.round(hp)+"/"+u.max+(Math.round(temp)?" ("+Math.round(temp)+")":"")
+        bars.push([barY,caption,color,ratio,Math.min(1,temp/u.max)])
+    }
     if(points){
         const sp=u.id===me?.id && spellHealth ? spellHealth.value : points.value
         bars.push([barY+spacing*scale,Math.round(sp)+"/"+points.max,u.kiEnergy?resourceColors.ki:resourceColors.sp,sp/points.max,0])
@@ -2042,7 +2107,13 @@ function drawResultFloater(ctx,time,f){
     const scale=zoom*easeOutBack(elapsed/f.pop,f.overshoot)
     const [x,y]=screen(f.point)
     if(scale<.02 || x<0 || x>width || y<0 || y>height) return
-    const rise=f.rise*(1-(1-progress)**2)*zoom
+    let rise=f.rise*(1-(1-progress)**2)*zoom
+    if(board.volleyball){
+        const gap=f.id==null?0:30*zoom+(menu && me?.id===f.id?wheelRadius():0)
+        rise+=gap
+        if(y<gap+50*zoom) rise=-rise
+        rise=Math.max(rise,y-height+16*scale)
+    }
     const cy=Math.max((f.modifier?34:16)*scale,y-rise)
     ctx.save()
     ctx.setTransform(dpr*scale,0,0,dpr*scale,x*dpr,cy*dpr)
@@ -2325,7 +2396,8 @@ function drawUnitToken(u,p,portrait,radius,time,elapsed,shadow=false){
             -spinWindupAngle+(360+spinWindupAngle)*easeOutBack(t/spinTime,1)
         ctx.rotate(angle*rad)
     }
-    ctx.scale(radius/20,radius/20*squish)
+    const lift=volley?.move?.id===u.id?volley.pose[1]:1
+    ctx.scale(radius/20*lift,radius/20*squish*lift)
     if(sporeClouds.length){
         const slam=sporeClouds.findLast(c=>c.id===u.id && board.sporeEffects?.[c.kind]?.squash)
         if(slam){
@@ -2496,6 +2568,21 @@ function drawEyeStrain(bounds,time,elapsed,ownGuides,windup){
 }
 
 function drawAimRange(time,attack,aimingGaze){
+    if(aimingServe() || target==="return_target"){
+        const {targets,colors,duration,overshoot}=board.servePreview
+        const elapsed=(time-aimStarted)/1000
+        let moving=false
+        for(const [x,y,difficulty,delay] of target==="return_target"?board.returnTiles:targets[me.volleyballTeam]){
+            const progress=(elapsed-delay)/duration
+            if(progress<1) moving=true
+            const scale=easeOutBack(progress,overshoot)
+            if(scale<=0) continue
+            ctx.fillStyle="rgba("+colors[difficulty].join(",")+",0.75)"
+            ctx.fill(hex(x,y,.8*scale))
+        }
+        if(moving) redraw()
+        return
+    }
     if(target==="disperse_thorn_whip"){
         const progress=(time-aimStarted)/overlayDuration
         if(progress<1) redraw()
@@ -2537,13 +2624,14 @@ function fillMoveMarkers(markers){
     }
 }
 function drawMoveMarkers(giganticCells){
-    if(target!=="move") return
-    const cached=moveMarkerCache.get(me)
+    if(target!=="move" && target!=="dive") return
+    const key=target==="dive"?me.diveCells:me
+    const cached=moveMarkerCache.get(key)
     if(cached && cached.layered===!!giganticCells){
         fillMoveMarkers(cached.markers)
         return cached.foregroundMarkers
     }
-    const cells=me.moveCells ? me.moveCells.flat() : me.moves
+    const cells=target==="dive" ? me.diveCells : me.moveCells ? me.moveCells.flat() : me.moves
     const normal=me.moveUsesKi?"#ffd700be":"#2ecc71be"
     const markers=new Map()
     let foregroundMarkers
@@ -2553,7 +2641,7 @@ function drawMoveMarkers(giganticCells){
         if(!layer.has(color)) layer.set(color,new Path2D())
         layer.get(color).addPath(hex(...cell,.8))
     }
-    moveMarkerCache.set(me,{layered:!!giganticCells,markers,foregroundMarkers})
+    moveMarkerCache.set(key,{layered:!!giganticCells,markers,foregroundMarkers})
     fillMoveMarkers(markers)
     return foregroundMarkers
 }
@@ -2564,18 +2652,52 @@ function drawAimPoints(){
     })
 }
 function drawReactionTimer(time){
-    if(board.reaction!=null && !board.redirect && !hiddenTokens.has(board.reaction)){
-        const reactor=board.units.find(u=>u.id===board.reaction)
-        const [x,y]=pos(reactor)
-        ctx.strokeStyle="#deb0ff"
-        ctx.lineWidth=2
-        ctx.beginPath()
-        ctx.arc(x,y-35,13,-Math.PI/2,-Math.PI/2+Math.PI*2*clamp(1-(time-countdownStart)/(1000*board.reactionTime),0,1))
-        ctx.stroke()
-        ctx.fillStyle="white";ctx.font="bold 16px system-ui";ctx.textAlign="center"
-        ctx.fillText(Math.max(0,Math.ceil(board.reactionTime-(time-countdownStart)/1000)),x,y-35)
-        redraw()
+    if(board.reaction==null || board.redirect || board.returnTiles?.length || hiddenTokens.has(board.reaction)) return
+    const reactor=board.units.find(u=>u.id===board.reaction)
+    if(!reactor) return
+    const [x,y]=pos(reactor)
+    const remaining=clamp(board.reactionTime-(time-countdownStart)/1000,0,board.reactionTime)
+    const frac=remaining/board.reactionTime
+    const aiming=reactor.id===me?.id && !!target
+    const compact=!aiming && (reactor.id!==me?.id || !reactionWheelOpen())
+    const touch=mobile(), gap=touch?10:8
+    const outer=wheelRadius()+gap
+    let radius, thickness, size
+    if(compact){
+        radius=reactor.diameter/2+4
+        thickness=touch?4:3
+        size=touch?16:13
+    }else{
+        radius=outer*easeOutBack((time-countdownStart)/350,1.8)
+        if(aiming){
+            const start=outer*easeOutBack((aimStarted-countdownStart)/350,1.8)
+            radius=start+(20+gap-start)*easeOutBack((time-aimStarted)/350,1.8)
+        }
+        thickness=touch?9:6
+        size=touch?26:20
     }
+    ctx.save()
+    ctx.translate(x,y)
+    if(!compact) ctx.scale(1/view.z,1/view.z)
+    if(radius>1 && frac>0){
+        ctx.strokeStyle=`rgba(${Math.round(231-185*frac)},${Math.round(76+128*frac)},${Math.round(60+53*frac)},0.9)`
+        ctx.lineWidth=thickness
+        ctx.beginPath()
+        ctx.arc(0,0,radius,-Math.PI/2,-Math.PI/2+Math.PI*2*frac)
+        ctx.stroke()
+    }
+    if(!aiming){
+        ctx.font=size+"px system-ui"
+        ctx.textAlign="center"
+        ctx.textBaseline="middle"
+        ctx.lineWidth=2
+        ctx.strokeStyle="black"
+        ctx.fillStyle="white"
+        ctx.strokeText(remaining.toFixed(1),0,0)
+        ctx.fillText(remaining.toFixed(1),0,0)
+    }
+    ctx.restore()
+    if(remaining>0) redraw()
 }
 function drawWindup(start,end,boltPath,progress){
     if(boltPath){
@@ -2594,8 +2716,190 @@ function drawWindup(start,end,boltPath,progress){
     ctx.strokeStyle="#e74c3caa"
     ctx.beginPath();ctx.moveTo(...start);ctx.lineTo(...end);ctx.stroke()
 }
+let volley=null
+function syncVolleyball(next,previous,fresh,time){
+    if(!next.volleyball){
+        volley=null
+        return
+    }
+    const clock=next.ballClock??0
+    const sent=next.volleySent??clock
+    if(fresh || !volley){
+        volley={at:time-clock*1000,offset:time-sent*1000}
+    }else{
+        const newBall=next.ball && next.ball.started!==previous.ball?.started
+        const newMove=next.volleyMove && next.volleyMove.started!==previous.volleyMove?.started
+        const resumed=previous.reaction!=null && next.reaction==null
+        const stepped=next.ball?.stepStarted!=null && next.ball.stepStarted!==previous.ball?.stepStarted
+        if(next.volleySent!=null && next.volleySent!==previous.volleySent){
+            volley.offset=Math.min(volley.offset,time-sent*1000)
+        }
+        if(newBall || newMove || resumed || stepped){
+            const start=newBall?next.ball.started:newMove?next.volleyMove.started:stepped?next.ball.stepStarted:previous.ballClock
+            const delay=next.volleySent==null?0:clamp((time-volley.offset)/1000-sent,0,.12)
+            const playback=Math.max(start,clock+delay-.12)
+            volley.at=time-playback*1000
+        }
+    }
+    if(next.setFade) volley.fadeAt=time
+    if(next.volleyMove){
+        volley.move=next.volleyMove
+        volley.bump=next.bump
+    }
+    if(next.ball || volley.ball?.impactAt==null) volley.ball=next.ball
+}
+function volleyTime(time){
+    const now=(time-volley.at)/1000
+    return board.reaction!=null?Math.min(now,board.ballClock):now
+}
+function volleyMovePose(move,bump,now,ease){
+    const t=clamp((now-move.started)/move.duration,0,1)
+    let reach
+    if(bump){
+        reach=bump.reach*(t<bump.contact?(t/bump.contact)**2:1-easeOutBack((t-bump.contact)/(1-bump.contact),bump.overshoot))
+    }else{
+        reach=move.hover?t*t*(3-2*t):1-(1-t)**ease
+    }
+    const p=move.origin.map((v,i)=>v+(move.destination[i]-v)*reach)
+    return [p,1+move.lift*Math.sin(Math.PI*t)]
+}
+function servePosition(p,time){
+    const {launch:a}=board.servePreview
+    const ball=board.ball
+    const age=volleyTime(time)-ball.started
+    if(ball.runFrom){
+        if(age>=ball.strike+a.retract) return p
+        const plant=ball.strike-a.charge
+        const run=clamp((age-a.jumpRun)/(ball.strike-a.jumpRun),0,1)
+        const offset=age<ball.strike ? a.travel*Math.max(0,(age-plant)/a.charge)**2 :
+            a.travel*(1-easeOutBack((age-ball.strike)/a.retract,a.overshoot))
+        return ball.runFrom.map((v,i)=>v+(ball.start[i]-v)*run**2+ball.direction[i]*offset)
+    }
+    const delay=board.ball.tossDelay?0:a.delay
+    const t=age-delay-a.windup
+    if(t<=-a.windup || t>=a.charge+a.retract) return p
+    const offset=t<0 ? -a.pull*(1-(-t/a.windup)**3) :
+        t<a.charge ? -a.pull+(a.travel+a.pull)*(t/a.charge)**2 :
+        a.travel*(1-easeOutBack((t-a.charge)/a.retract,a.overshoot))
+    return p.map((v,i)=>v+board.ball.direction[i]*offset)
+}
+function drawVolleyball(time){
+    const ball=volley?.ball
+    if(!ball) return
+    const {image,size,launch,frames=48}=board.servePreview
+    const now=volleyTime(time)
+    if(ball.impactAt!=null && now>=ball.impactAt+launch.netGrow+launch.netShrink){
+        volley.ball=null
+        return
+    }
+    const sprite=images.get(image)
+    if(!sprite?.naturalWidth) return
+    const {x,y,scale,spin,stretch}=volleyballPose(ball,now,board.servePreview)
+    const diameter=size*scale
+    ctx.save()
+    ctx.translate(x,y)
+    let rotation=spin
+    if(stretch>1){
+        const angle=Math.atan2(ball.direction[1],ball.direction[0])
+        ctx.rotate(angle)
+        ctx.scale(stretch,1/Math.sqrt(stretch))
+        rotation-=Math.round(angle*frames/(2*Math.PI))
+    }
+    ctx.rotate(rotation*2*Math.PI/frames)
+    ctx.drawImage(silhouetteMask(sprite),-diameter/2,-diameter/2,diameter,diameter)
+    ctx.restore()
+    const count=volleyballCount(ball,now)
+    if(count && scale>0){
+        const color=board.servePreview.colors[count>=4?0:count>=2?1:2]
+        ctx.save()
+        ctx.translate(x,y)
+        ctx.scale(Math.min(1,scale),Math.min(1,scale))
+        ctx.font="17px system-ui"
+        ctx.textAlign="center"
+        ctx.textBaseline="middle"
+        ctx.lineJoin="round"
+        ctx.lineWidth=4
+        ctx.strokeStyle="#10141d"
+        ctx.fillStyle="rgb("+color.join(",")+")"
+        ctx.strokeText(String(count),0,0)
+        ctx.fillText(String(count),0,0)
+        ctx.restore()
+    }
+    if(board.reaction==null) redraw()
+}
+function volleyballCount(ball,now){
+    if(ball.roll==null || (ball.impactAt!=null && now>=ball.impactAt)) return 0
+    const moving=ball.stepStarted!=null && now<ball.stepStarted+ball.duration
+    return ball.momentum-ball.steps+Number(moving)
+}
+function volleyballPose(ball,now,{ease,launch,frames=48}){
+    const progress=ball.stepStarted==null?1:clamp((now-ball.stepStarted)/ball.duration,0,1)
+    const toss=ball.kind==="overpass" || ball.kind==="set"
+    const returning=ball.kind==="block" || ball.kind==="dump" || ball.kind==="quickset" || toss
+    const remaining=toss?1-progress*progress*(3-2*progress):(1-progress)**ease
+    const fraction=(ball.steps-remaining)/ball.momentum
+    const age=Math.max(0,now-ball.started-(ball.tossDelay??0))
+    const contact=returning?0:ball.runFrom?launch.jumpContact:launch.contact
+    const flight=toss?1:clamp((age-contact)/launch.flight,0,1)
+    const impact=ball.impactAt!=null && now>=ball.impactAt
+    let [x,y]=impact ? (ball.netPoint??ball.destination) : ball.origin.map((v,i)=>flight<1 ? v+(ball.start[i]-v)*(1-flight)**ease : v+(ball.destination[i]-v)*fraction)
+    if(ball.swerve && flight>=1 && !impact){
+        const [previous,current]=ball.swerve
+        const blend=progress*progress*(3-2*progress)
+        const offset=previous+(current-previous)*blend
+        x-=ball.direction[1]*offset
+        y+=ball.direction[0]*offset
+    }
+    let scale=returning?1:easeOutBack(age/launch.pop,launch.overshoot)
+    if(toss){
+        const rise=1-(1-Math.min(1,age/launch.rise))**3
+        scale+=(launch.peak-1)*rise*(1-fraction*fraction)
+    }
+    if(ball.pickup && age<contact && !impact){
+        const p=age/contact
+        const reach=p*p*(3-2*p)
+        x=ball.pickup[0]+(ball.start[0]-ball.pickup[0])*reach
+        y=ball.pickup[1]+(ball.start[1]-ball.pickup[1])*reach
+        scale=1+(ball.pickupScale-1)*(1-reach)+p*(1-p)
+    }
+    if(ball.runFrom && age<contact && !impact){
+        const p=age/contact
+        const reach=1-(1-Math.min(1,age/launch.jumpToss))**ease
+        x=ball.runFrom[0]+(ball.start[0]-ball.runFrom[0])*reach
+        y=ball.runFrom[1]+(ball.start[1]-ball.runFrom[1])*reach
+        scale*=1+p*(1-p)
+    }
+    if(impact){
+        const t=now-ball.impactAt
+        const p=clamp((t-launch.netGrow)/launch.netShrink,0,1)
+        scale=t<launch.netGrow ? 1+(launch.netPeak-1)*(1-(1-t/launch.netGrow)**2) : launch.netPeak*(1-p*p*(3-2*p))
+    }
+    let stretch=1
+    if((ball.kind==="serve_jump" || ball.kind==="spike" || ball.kind==="quickset") && !ball.tossDelay){
+        const start=ball.stepStarted??(ball.started+contact)
+        const end=Math.min(start+(ball.stepStarted==null?launch.flight:ball.duration),ball.impactAt??Infinity)
+        if(now>start && now<end){
+            const p=(now-start)/(end-start)
+            stretch=1+launch.stretch*(256/27)*p*(1-p)**3
+        }
+    }
+    const spin=Math.floor(age*frames/ball.spin)%frames
+    return {x,y,spin,scale,stretch}
+}
+function drawSetFade(time){
+    const overlay=$("setFade")
+    const transition=board.setFade
+    overlay.hidden=!transition
+    if(!transition) return
+    const {started,fade,hold,ready}=transition
+    const elapsed=board.ballClock-started+Math.max(0,(time-volley.fadeAt)/1000)
+    const progress=clamp((ready?2*fade+hold-elapsed:elapsed)/fade,0,1)
+    overlay.style.opacity=progress*progress*(3-2*progress)
+    if(ready?progress>0:progress<1) redraw()
+}
 function draw(time){
     frame=0
+    if(board?.setFade) drawSetFade(time)
     clearTimeout(effectTimer)
     effectDelay=Infinity
     if(floatersDirty){
@@ -2656,8 +2960,16 @@ function draw(time){
     const burstEffects=[]
     const labels=[]
     const hitTime=board.reaction!=null?reactionStart:time
+    const gameNow=volley?volleyTime(time):0
+    if(volley && board.reaction!=null && gameNow<board.ballClock) redraw()
+    if(volley?.move && gameNow>=volley.move.started+volley.move.duration) volley.move=null
+    if(volley?.move){
+        volley.pose=volleyMovePose(volley.move,volley.bump,gameNow,board.servePreview.ease)
+        if(board.reaction==null) redraw()
+    }
     for(const u of board.units){
-        let p=pos(u)
+        let p=volley?.move?.id===u.id?volley.pose[0]:pos(u)
+        if(board.ball?.server===u.id && (board.ball.kind.startsWith("serve_") || board.ball.kind==="spike") && !board.ball.steps) p=servePosition(p,time)
         let leavingGiant=false
         const shadow=hiddenTokens.has(u.id) && u.hp>0 && !u.exploded && (board.attack?.id===u.id || whipCaster(u))
         if(hiddenTokens.has(u.id) && !shadow){
@@ -2845,6 +3157,7 @@ function draw(time){
         ctx.drawImage(sprite,-diameter/2,-diameter/2,diameter,diameter)
         ctx.restore()
     }
+    drawVolleyball(time)
     drawMovementSounds(time)
     for(const pose of silhouettes) drawUnitToken(...pose,time,elapsed,true)
     drawWhips(elapsed,tokenBounds)
@@ -2902,6 +3215,25 @@ function wheelArc(x,y,r){
 function wheelRadius(){
     return Math.min(mobile()?170:140,(width-8)/2,(height-8)/2)
 }
+const wheelMotion=matchMedia("(prefers-reduced-motion: no-preference)")
+let wheelHover=null
+function wheelWeights(buttons,hovered,now){
+    if(!wheelHover || wheelHover.first!==buttons[0] || wheelHover.from.length!==buttons.length){
+        wheelHover={first:buttons[0],hovered:null,from:buttons.map(()=>1),started:now-300}
+    }
+    const state=wheelHover
+    const progress=wheelMotion.matches?(now-state.started)/300:1
+    const ease=easeOutBack(progress,2.2)
+    const weights=state.from.map((w,i)=>Math.max(.35,w+((buttons[i]===state.hovered?1.7:1)-w)*ease))
+    if(state.hovered!==hovered){
+        state.from=weights
+        state.hovered=hovered
+        state.started=now
+        if(!wheelMotion.matches) return buttons.map(b=>b===hovered?1.7:1)
+    }
+    if(now-state.started<300 && wheelMotion.matches) redraw()
+    return weights
+}
 function positionWheel(hovered=$("wheel").querySelector(".sector:enabled:hover")){
     const root=$("wheel")
     const [x,y]=screen(pos(me))
@@ -2910,13 +3242,14 @@ function positionWheel(hovered=$("wheel").querySelector(".sector:enabled:hover")
     const [start,span]=wheelArc(x,y,outer*scale)
     const buttons=Array.from(root.children)
     const gap=mobile()?5:4
-    const total=buttons.length+(hovered ? 0.7 : 0)
+    const weights=wheelWeights(buttons,hovered,performance.now())
+    const total=weights.reduce((sum,w)=>sum+w,0)
     root.style.left=x+"px"
     root.style.top=y+"px"
     root.style.transform="scale("+scale+")"
     let angle=start
-    for(const b of buttons){
-        const sector=span*(b===hovered?1.7:1)/total
+    for(const [i,b] of buttons.entries()){
+        const sector=span*weights[i]/total
         const mid=(angle+sector/2)*rad
         const shape=[]
         for(const radius of [outer,inner]){
@@ -2945,11 +3278,14 @@ $("wheel").addEventListener("click",e=>{
     if(e.detail && e.target.closest(".sector")!==pressedSector) e.stopPropagation()
     pressedSector=null
 },true)
+function reactionWheelOpen(){
+    return menu==="reaction" || menu==="volleyball_attack" || menu==="volleyball_receive"
+}
 function wheel(which){
     if(!live || !me || pending || !me.hp) return
     canvas.style.cursor="grab"
     selectToken(me.id)
-    menu=which
+    menu=board.volleyball && me.movementOnly && which==="main" ? "volleyball_move" : which
     target=null
     aimPoints=[]
     const root=$("wheel")
@@ -2961,25 +3297,58 @@ function wheelOptions(){
     if(board.reaction!=null && board.reaction!==me.id) return normalUnits.find(u=>u.id===me.id)??me
     return me
 }
+function aimingServe(){
+    return target==="serve_normal" || target==="serve_float" || target==="serve_jump"
+}
 function validAim(){
+    if(target==="return_target") return board.reaction===me.id && !!board.returnTiles?.length
+    if(aimingServe()) return board.volleyball && (target==="serve_jump"?me.canJumpServe:me.canServe)
+    if(target==="dive") return !!me.diveCells?.length
     if(target==="move") return me.moves.length>0
     const option=aimOption()
     if(!option || option.enabled===false || option.ready===false) return false
     return !!option.menu || (me.action && (me.initiativeLeader??me.summoner??me.id)===board.turn)
 }
-function refreshWheel(){
-    const root=$("wheel")
-    const turn=(me.initiativeLeader??me.summoner??me.id)===board.turn, action=turn && me.action
+function volleyballButtons(){
+    if(menu==="reaction") return [
+        ["Attack",()=>wheel("volleyball_attack"),board.canOverpass],
+        ["Receive",()=>wheel("volleyball_receive"),board.canBlock || board.canSet]
+    ]
+    if(menu==="volleyball_attack") return [
+        ["Cancel",()=>wheel("reaction"),true],
+        ["Spike",()=>send("spike"),board.canSpike],["Dump",()=>send("dump"),board.canDump],
+        ["Overpass",()=>send("overpass"),board.canOverpass]
+    ]
+    if(menu==="volleyball_receive"){
+        const choices=[["Cancel",()=>wheel("reaction"),true]]
+        if(board.ball.kind!=="set" && board.ball.kind!=="quickset") choices.push(["Block",()=>send("block"),board.canBlock])
+        choices.push(["Set",()=>send("set"),board.canSet],["Quickset",()=>send("quickset"),board.canSet])
+        return choices
+    }
+    if(menu==="actions") return [["Cancel",()=>wheel("main"),true],["Serve",()=>wheel("serve"),me.canServe]]
+    if(menu==="serve") return [["Cancel",()=>wheel("actions"),true],["Normal",()=>aim("serve_normal"),me.canServe],["Float",()=>aim("serve_float"),me.canServe],["Jump",()=>aim("serve_jump"),me.canJumpServe]]
+    if(menu==="volleyball_move" || me.movementOnly) return [
+        ...me.movementOnly?[]:[["Cancel",()=>wheel("main"),true]],
+        ["Reposition",()=>aim("move"),!!me.moves.length,board.freeMovement?null:"("+me.speed+"ft)"],
+        ...(board.ball?[
+            ["Hold",()=>send("hold"),me.canHold],
+            ["Dive",()=>aim("dive"),!!me.diveCells.length]
+        ]:[])
+    ]
+    return [["Action",()=>wheel("actions"),!board.ball && me.canServe!=null],["Move",()=>wheel("volleyball_move"),true]]
+}
+function combatButtons(turn){
+    const action=turn && me.action
     const {powers=[],attackPages}=wheelOptions()
     const group=name=>powers.filter(p=>p.menu===name).map(p=>[p.name,()=>p.aim?aim(p.key):send("power",{key:p.key}),p.enabled!==false,null,p.active])
     const attackParents={melee:"attacks",ranged:"attacks",prepare_melee:"prepare_attacks",prepare_ranged:"prepare_attacks"}
     const page=attackParents[menu]??menu
     let buttons={
-        utility:group("utility"),spells:group("spells"),prepare:[],prepare_attacks:group("prepare_attacks"),prepare_ddd:group("prepare_ddd"),prepare_spells:group("prepare_spells"),
+        utility:[[me.prone?"Stand Up":"Prone",()=>send("prone"),me.canProne,null,me.prone],...group("utility")],spells:group("spells"),prepare:[],prepare_attacks:group("prepare_attacks"),prepare_ddd:group("prepare_ddd"),prepare_spells:group("prepare_spells"),
         haste:group("haste"),reaction:group("reaction"),
         swap_incense:(me.incense??[]).map(([key,name,count])=>[name,()=>send("power",{key}),
             powers.some(p=>p.menu==="swap_incense" && p.key===key && p.enabled!==false),count]),
-        main:[["Action",()=>wheel("actions"),action],["Bonus Action",()=>wheel("bonus"),turn && (me.bonuses.length>0 || powers.some(p=>p.menu==="bonus"))],["Move",()=>aim("move"),!!me.moves.length,"("+me.speed+"ft)"],[me.prone?"Stand Up":"Prone",()=>send("prone"),me.canProne,null,me.prone]],
+        main:[["Action",()=>wheel("actions"),action],["Bonus Action",()=>wheel("bonus"),turn && (me.bonuses.length>0 || powers.some(p=>p.menu==="bonus"))],["Move",()=>aim("move"),!!me.moves.length,"("+me.speed+"ft)"],["Special",()=>wheel("utility"),true]],
         actions:[["Attack",()=>wheel("attacks"),action && (me.attacks.some(a=>a.ready!==false) || powers.some(p=>p.menu==="attacks"))],["General Utility",()=>wheel("ddd"),action && me.other!==false]],
         attacks:me.attacks.map(a=>[a.name,()=>a.instant?send("attack",{key:a.key,x:me.center[0],y:me.center[1]}):aim(a.key),action && a.ready!==false,a.counter]),
         ddd:me.generalActions.map(key=>[key[0].toUpperCase()+key.slice(1),()=>send("ddd",{key}),action]),
@@ -3001,12 +3370,18 @@ function refreshWheel(){
             return [[key.endsWith("melee")?"Melee":"Ranged",()=>wheel(key),enabled]]
         })
     }
-    for(const [key,label,where] of [["utility","Special","main"],["haste","Haste","main"],["spells","Spells","actions"],["prepare","Prepare","actions"],
+    for(const [key,label,where] of [["haste","Haste","main"],["spells","Spells","actions"],["prepare","Prepare","actions"],
         ["prepare_attacks","Attacks","prepare"],["prepare_ddd","General Utility","prepare"],["prepare_spells","Spells","prepare"]]){
         if(menu===where && powers.some(p=>p.menu===key || (key==="prepare" && p.menu.startsWith("prepare_")))) buttons.push([label,()=>wheel(key),true])
     }
     const parent={...attackParents,attacks:"actions",ddd:"actions",swap_incense:"actions",actions:"main",bonus:"main",spells:"actions",prepare:"actions",prepare_attacks:"prepare",prepare_ddd:"prepare",prepare_spells:"prepare",utility:"main",haste:"main"}[menu]
     if(parent) buttons.unshift(["Cancel",()=>wheel(parent),true])
+    return buttons
+}
+function refreshWheel(){
+    const root=$("wheel")
+    const turn=(me.initiativeLeader??me.summoner??me.id)===board.turn
+    const buttons=board.volleyball?volleyballButtons():combatButtons(turn)
     while(root.childElementCount>buttons.length) root.lastElementChild.remove()
     for(const [i,[label,handler,on,sub,active]] of buttons.entries()){
         const b=root.children[i]??node("button",null,"sector")
@@ -3052,8 +3427,9 @@ function aimOption(){
     return me.attacks.find(a=>a.key===target)??wheelOptions().powers?.find(a=>a.key===target && a.aim)
 }
 function cancelAim(){
-    if(board.redirect && board.reaction===me.id) return
-    if(target) wheel(target==="move"?"main":wheelOptions().attackPages?.[target]??aimOption()?.menu??"attacks")
+    if((board.redirect || board.returnTiles?.length) && board.reaction===me.id) return
+    if(board.volleyball && (target==="move" || target==="dive")) return wheel("volleyball_move")
+    if(target) wheel(aimingServe()?"serve":target==="move"?"main":wheelOptions().attackPages?.[target]??aimOption()?.menu??"attacks")
     else closeMenu()
 }
 const hitTest=document.createElement("canvas").getContext("2d")
@@ -3064,7 +3440,12 @@ function tokenAt(at){
         .find(u=>distance(at,pos(u))<=20 || u.cells?.some(c=>hitTest.isPointInPath(hex(...c),...at)))
 }
 function tap(p){
-    if(!live || !me || pending) return
+    if(!live || !me || pending || board.setFade) return
+    if(target==="return_target"){
+        const cell=board.returnTiles.find(([x,y])=>hitTest.isPointInPath(hex(x,y),...point(p)))
+        if(cell && validAim()) send(target,{x:cell[0],y:cell[1]})
+        return
+    }
     if(board.reaction===me.id && aimOption()?.menu!=="reaction") return
     if(board.busy && target && board.reaction!==me.id) return
     input.blur()
@@ -3074,8 +3455,20 @@ function tap(p){
     const covered=me.gigantic && picked && picked!==me
     if(!covered && (own || distance(at,pos(me))<=(target?20:Math.max(20,15/view.z))) && !["bloom","decay","sleep","arcane_touch","healing_word","sanctuary","geyser","whirlpool","erupt","flood","replenish"].includes(aimedAbility())){
         if(menu || target) cancelAim()
-        else if(selectedId===me.id) wheel("main")
+        else if(selectedId===me.id || me.movementOnly) wheel("main")
         else if(me.hp>0) selectToken(me.id)
+        return
+    }
+    if(aimingServe()){
+        const cell=board.servePreview.targets[me.volleyballTeam].find(([x,y])=>hitTest.isPointInPath(hex(x,y),...at))
+        if(!cell || !validAim()) return cancelAim()
+        send(target,{x:cell[0],y:cell[1]})
+        return
+    }
+    if(target==="dive"){
+        const cell=me.diveCells.find(([x,y])=>hitTest.isPointInPath(hex(x,y),...at))
+        if(!cell) return cancelAim()
+        send("dive",{x:cell[0],y:cell[1]})
         return
     }
     if(target==="move"){
@@ -3109,6 +3502,7 @@ function tap(p){
     } else {
         closeMenu()
         selectToken(picked?.id??null)
+        if(picked?.movementOnly && me.id===picked.id) wheel("volleyball_move")
     }
 }
 const xy=e=>[e.clientX,e.clientY-canvas.getBoundingClientRect().top]
@@ -3160,7 +3554,7 @@ canvas.onwheel=e=>{
     e.preventDefault()
     if(world) zoom(xy(e),xy(e),view.z*Math.exp(-e.deltaY*.0017))
 }
-window.onkeydown=e=>{if(e.key==="Escape" && !(board?.redirect && board.reaction===me?.id)){if(!menu && !target) selectToken(null);closeMenu();input.blur()}}
+window.onkeydown=e=>{if(e.key==="Escape" && !((board?.redirect || board?.returnTiles?.length) && board.reaction===me?.id)){if(!menu && !target) selectToken(null);closeMenu();input.blur()}}
 window.onresize=resize
 resize()
 function joinTable(){

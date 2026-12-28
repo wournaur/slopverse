@@ -40,6 +40,15 @@ header{height:var(--bar);padding:0 30px;justify-content:space-between;background
 #initiative div{position:relative;border:1px solid transparent;border-radius:50%;width:40px;height:40px;opacity:.6}
 #initiative .turn{border-color:var(--accent);opacity:1}
 #initiative img{width:100%}
+#initiative.volleyball div{opacity:1}
+#initiative.volleyball span{white-space:nowrap;font-size:20px;font-variant-numeric:tabular-nums}
+@media(max-width:1300px){
+header:has(.volleyball) #profile{max-width:calc(50vw - 205px)}
+header:has(.volleyball) #profile>div{min-width:0}
+header:has(.volleyball) #name{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+header:has(.volleyball) :is(#health,#spellPoints,#eyeStrain){max-width:100%}
+}
+
 #initiative b{position:absolute;right:-6px;bottom:-2px;background:#242e3b;border-radius:6px;font-size:12px;padding:1px 4px}
 #network i{background:#e9bb6a;height:8px;width:8px;border-radius:50%;margin-right:9px}
 .live #network i{background:var(--accent);box-shadow:0 0 10px #8ce5cf55}
@@ -140,8 +149,9 @@ form button{background:#326365;padding:0 11px;border-radius:10px}
 .line.ooc small{color:var(--accent)}
 .line.ooc p,#compose.ooc input{background:#1b353a}
 #compose.ooc #speaker{border-color:var(--accent)}
+#setFade{position:fixed;inset:0;z-index:6;background:black}
 #wheel{position:absolute;z-index:3;width:0;height:0}
-#wheel button{position:absolute;transform:translate(-50%,-50%);color:#f6f8ff}
+#wheel button{position:absolute;left:0;top:0;transform:translate(-50%,-50%);color:#f6f8ff}
 #wheel .sector{padding:0;background:#1c2232cd;font-weight:400}
 #wheel .sector span{position:absolute;transform:translate(-50%,-50%);white-space:pre;line-height:1.15;pointer-events:none}
 #wheel .sector small{display:block;font-size:.7em}
@@ -150,8 +160,7 @@ form button{background:#326365;padding:0 11px;border-radius:10px}
 #wheel .sector:disabled{background:#2c2c2caa;color:#7c7c84}
 #wheel .sector:hover:enabled,#wheel .sector:focus-visible{background:#323c56e1}
 @media(prefers-reduced-motion:no-preference){
-#wheel .sector{animation:openWheel .38s cubic-bezier(.2,1.4,.42,1);transition:clip-path .3s cubic-bezier(.2,1.35,.42,1),background-color .12s}
-#wheel .sector span{transition:left .3s cubic-bezier(.2,1.35,.42,1),top .3s cubic-bezier(.2,1.35,.42,1)}
+#wheel .sector{animation:openWheel .38s cubic-bezier(.2,1.4,.42,1);transition:background-color .12s}
 @keyframes openWheel{from{transform:translate(-50%,-50%) scale(.05);opacity:.3}}
 }
 #notice{position:absolute;left:50%;transform:translateX(-50%);top:14px;padding:9px 17px;text-align:center;font-size:14px}
@@ -191,6 +200,11 @@ header{padding:0 12px}
 #order{left:auto;right:32px;transform:none}
 #round{font-size:10px}
 #initiative div{width:28px;height:28px}
+#initiative.volleyball{gap:3px}
+#initiative.volleyball div{width:min(6vw,28px);height:min(6vw,28px)}
+#initiative.volleyball span{font-size:14px}
+header:has(.volleyball) #profile{max-width:calc(100vw - min(36vw,168px) - 100px)}
+header:has(.volleyball) :is(#health,#spellPoints,#eyeStrain){width:calc(100vw - min(36vw,168px) - 145px)}
 #status{display:none}
 #network i{margin:0}
 #chat{z-index:4}
