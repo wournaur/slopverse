@@ -1000,13 +1000,15 @@ function update(next,actor) {
             animation=null
         }
         volley.move=null
+        volley.redMove=null
         if(board.setFade.ready){
             volley.ball=null
             resultFloaters.clear()
         }
     }
     drawSetFade(performance.now())
-    if(board.volleyball && (!!board.ball!==!!previous?.ball) && (menu || aimingServe() || target==="dive")) closeMenu()
+    const redLaunch=board.redAI && board.ball && board.units.some(u=>u.id===board.ball.server && u.volleyballTeam==="volleyball_red")
+    if(board.volleyball && (!!board.ball!==!!previous?.ball) && ((menu && !redLaunch) || aimingServe() || target==="dive")) closeMenu()
     if(board.reaction==null) normalUnits=board.units
     else if(mapChanged) normalUnits=[]
     if(fresh && !actor) seatMessage("spectate")
@@ -1102,7 +1104,7 @@ function update(next,actor) {
         }
         if(previous.attack && !next.attack) animation=null
         const jumpStep=next.ball?.runFrom && next.ball.started!==previous.ball?.started && moved?.id===next.ball.server
-        if(moved && !next.setFade && !next.volleyMove && !jumpStep && !swaps.some(s=>s.id===moved.id) && !next.grapples?.some(g=>g.id===moved.id && g.kind==="drag")){
+        if(moved && !next.setFade && !next.volleyMove && moved.id!==next.redMove?.id && !jumpStep && !swaps.some(s=>s.id===moved.id) && !next.grapples?.some(g=>g.id===moved.id && g.kind==="drag")){
             const old=previous.units.find(v=>v.id===moved.id)
             animation={id:moved.id,from:pos(old),fromCell:[old.x,old.y],at:performance.now()}
         }
@@ -1155,7 +1157,7 @@ function update(next,actor) {
         }else if(board.redirect){
             if(target!=="deflect_projectile" && !pending) aim("deflect_projectile")
         }else if(!reactionWheelOpen() && aimOption()?.menu!=="reaction" && !pending) wheel("reaction")
-    }else if(board.volleyball && me?.canHold && !board.busy && (fresh || !previousActor?.canHold)){
+    }else if(board.volleyball && me?.canHold && !board.busy && !redLaunch && (fresh || !previousActor?.canHold)){
         wheel("volleyball_move")
     }else if(reopen) wheel("main")
     $("spectator").hidden=!!playerUnit
@@ -2396,7 +2398,7 @@ function drawUnitToken(u,p,portrait,radius,time,elapsed,shadow=false){
             -spinWindupAngle+(360+spinWindupAngle)*easeOutBack(t/spinTime,1)
         ctx.rotate(angle*rad)
     }
-    const lift=volley?.move?.id===u.id?volley.pose[1]:1
+    const lift=volley?.redMove?.id===u.id?volley.redPose[1]:volley?.move?.id===u.id?volley.pose[1]:1
     ctx.scale(radius/20*lift,radius/20*squish*lift)
     if(sporeClouds.length){
         const slam=sporeClouds.findLast(c=>c.id===u.id && board.sporeEffects?.[c.kind]?.squash)
@@ -2729,19 +2731,21 @@ function syncVolleyball(next,previous,fresh,time){
     }else{
         const newBall=next.ball && next.ball.started!==previous.ball?.started
         const newMove=next.volleyMove && next.volleyMove.started!==previous.volleyMove?.started
+        const newRedMove=next.redMove && next.redMove.started!==previous.redMove?.started
         const resumed=previous.reaction!=null && next.reaction==null
         const stepped=next.ball?.stepStarted!=null && next.ball.stepStarted!==previous.ball?.stepStarted
         if(next.volleySent!=null && next.volleySent!==previous.volleySent){
             volley.offset=Math.min(volley.offset,time-sent*1000)
         }
-        if(newBall || newMove || resumed || stepped){
-            const start=newBall?next.ball.started:newMove?next.volleyMove.started:stepped?next.ball.stepStarted:previous.ballClock
+        if(newBall || newMove || newRedMove || resumed || stepped){
+            const start=newBall?next.ball.started:newMove?next.volleyMove.started:newRedMove?next.redMove.started:stepped?next.ball.stepStarted:previous.ballClock
             const delay=next.volleySent==null?0:clamp((time-volley.offset)/1000-sent,0,.12)
             const playback=Math.max(start,clock+delay-.12)
             volley.at=time-playback*1000
         }
     }
     if(next.setFade) volley.fadeAt=time
+    if(next.redMove) volley.redMove=next.redMove
     if(next.volleyMove){
         volley.move=next.volleyMove
         volley.bump=next.bump
@@ -2962,13 +2966,18 @@ function draw(time){
     const hitTime=board.reaction!=null?reactionStart:time
     const gameNow=volley?volleyTime(time):0
     if(volley && board.reaction!=null && gameNow<board.ballClock) redraw()
+    if(volley?.redMove && gameNow>=volley.redMove.started+volley.redMove.duration) volley.redMove=null
+    if(volley?.redMove){
+        volley.redPose=volleyMovePose(volley.redMove,null,gameNow,board.servePreview.ease)
+        if(board.reaction==null) redraw()
+    }
     if(volley?.move && gameNow>=volley.move.started+volley.move.duration) volley.move=null
     if(volley?.move){
         volley.pose=volleyMovePose(volley.move,volley.bump,gameNow,board.servePreview.ease)
         if(board.reaction==null) redraw()
     }
     for(const u of board.units){
-        let p=volley?.move?.id===u.id?volley.pose[0]:pos(u)
+        let p=volley?.redMove?.id===u.id?volley.redPose[0]:volley?.move?.id===u.id?volley.pose[0]:pos(u)
         if(board.ball?.server===u.id && (board.ball.kind.startsWith("serve_") || board.ball.kind==="spike") && !board.ball.steps) p=servePosition(p,time)
         let leavingGiant=false
         const shadow=hiddenTokens.has(u.id) && u.hp>0 && !u.exploded && (board.attack?.id===u.id || whipCaster(u))
@@ -3322,7 +3331,7 @@ function volleyballButtons(){
     if(menu==="volleyball_receive"){
         const choices=[["Cancel",()=>wheel("reaction"),true]]
         if(board.ball.kind!=="set" && board.ball.kind!=="quickset") choices.push(["Block",()=>send("block"),board.canBlock])
-        choices.push(["Set",()=>send("set"),board.canSet],["Quickset",()=>send("quickset"),board.canSet])
+        choices.push(["Set",()=>send("set"),board.canSet],["Quickset",()=>send("quickset"),board.canQuickset])
         return choices
     }
     if(menu==="actions") return [["Cancel",()=>wheel("main"),true],["Serve",()=>wheel("serve"),me.canServe]]
