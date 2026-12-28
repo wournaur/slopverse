@@ -2868,13 +2868,13 @@ function drawVolleyball(time){
     }
     const sprite=images.get(image)
     if(!sprite?.naturalWidth) return
-    const {x,y,scale,spin,stretch,direction}=volleyballPose(ball,now,board.servePreview)
+    const {x,y,scale,spin,stretch}=volleyballPose(ball,now,board.servePreview)
     const diameter=size*scale
     ctx.save()
     ctx.translate(x,y)
     let rotation=spin
     if(stretch>1){
-        const angle=Math.atan2(direction[1],direction[0])
+        const angle=Math.atan2(ball.direction[1],ball.direction[0])
         ctx.rotate(angle)
         ctx.scale(stretch,1/Math.sqrt(stretch))
         rotation-=Math.round(angle*frames/(2*Math.PI))
@@ -2911,7 +2911,7 @@ function volleyballPose(ball,now,{ease,launch,frames=48}){
     const toss=ball.kind==="overpass" || ball.kind==="set"
     const lob=toss || ball.kind==="serve_sky"
     const returning=ball.kind==="block" || ball.kind==="dump" || ball.kind==="quickset" || toss
-    const remaining=lob?1-progress*progress*(3-2*progress):(1-progress)**ease
+    const remaining=ball.aiHold?1-progress:lob?1-progress*progress*(3-2*progress):(1-progress)**ease
     const fraction=(ball.steps-remaining)/ball.momentum
     const age=Math.max(0,now-ball.started-(ball.tossDelay??0))
     const contact=returning?(ball.centerTime??0):ball.runFrom?launch.jumpContact:launch.contact
@@ -2963,7 +2963,7 @@ function volleyballPose(ball,now,{ease,launch,frames=48}){
         scale*=1+p*(1-p)
     }
     let spin=Math.floor(age*frames/ball.spin)%frames
-    let stretch=1, direction=ball.direction
+    let stretch=1
     if(impact && ball.rollTo){
         const t=now-ball.impactAt
         const fall=clamp(t/launch.drop,0,1)
@@ -2973,33 +2973,6 @@ function volleyballPose(ball,now,{ease,launch,frames=48}){
         y=ball.start[1]+(ball.rollTo[1]-ball.start[1])*travel+launch.ballSize*.65*fall**2*(1-travel)
         spin=Math.floor((age-t)/ball.spin*frames+travel*frames*.5)%frames
         scale=1-.25*fall**2
-    }else if(impact && ball.bounceTo){
-        const elapsed=now-ball.impactAt
-        const wallTime=ball.wallTime??ball.aftermath
-        const t=elapsed-wallTime
-        if(t<0 || !ball.rebound){
-            const p=Math.min(1,elapsed/wallTime)
-            const hop=4*p*(1-p)
-            x=ball.destination[0]+(ball.bounceTo[0]-ball.destination[0])*p
-            y=ball.destination[1]+(ball.bounceTo[1]-ball.destination[1])*p-launch.ballSize*hop
-            scale=1+.2*hop
-            stretch=1+launch.stretch*clamp(-t/.045,0,1)
-        }else if(t<launch.squash){
-            const squash=Math.sin(Math.PI*t/launch.squash)
-            x=ball.bounceTo[0]
-            y=ball.bounceTo[1]
-            scale=1-.35*squash
-            stretch=1+1.25*squash
-            direction=[1,0]
-        }else{
-            const p=Math.min(1,(t-launch.squash)/launch.reboundTime)
-            direction=ball.rebound
-            const travel=launch.ballSize*5*p*(1.4-.4*p)
-            x=ball.bounceTo[0]+direction[0]*travel
-            y=ball.bounceTo[1]+direction[1]*travel
-            scale=Math.min(1,(1-p)*4)
-            stretch=1+launch.stretch*Math.min(1,p*5)*(1-p*p)
-        }
     }else if(impact){
         const t=now-ball.impactAt
         const p=clamp((t-launch.netGrow)/launch.netShrink,0,1)
@@ -3012,7 +2985,7 @@ function volleyballPose(ball,now,{ease,launch,frames=48}){
             stretch=1+launch.stretch*(256/27)*p*(1-p)**3
         }
     }
-    return {x,y,spin,scale,stretch,direction}
+    return {x,y,spin,scale,stretch}
 }
 function drawSetFade(time){
     const overlay=$("setFade")
