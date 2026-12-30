@@ -2832,7 +2832,8 @@ function syncVolleyball(next,previous,fresh,time){
         if(next.volleySent!=null && next.volleySent!==previous.volleySent){
             volley.offset=Math.min(volley.offset,time-sent*1000)
         }
-        if(newBall || newMove || newRedMove || resumed || stepped){
+        if(stepped && ball.glide && !newBall) volley.previousStep=previous.ball
+        if(newBall || resumed || (!ball?.glide && (newMove || newRedMove || stepped))){
             const start=newBall?ball.started:newMove?next.volleyMove.started:newRedMove?next.redMove.started:stepped?next.ball.stepStarted:previous.ballClock
             const delay=next.volleySent==null?0:clamp((time-volley.offset)/1000-sent,0,.12)
             const playback=Math.max(start,clock+delay-.12)
@@ -2946,10 +2947,11 @@ function servePosition(p,time){
     return p.map((v,i)=>v+board.ball.direction[i]*offset)
 }
 function drawVolleyball(time){
-    const ball=volley?.ball
+    let ball=volley?.ball
     if(!ball) return
     const {image,size,launch,frames=48}=board.servePreview
     const now=volleyTime(time)
+    if(ball.glide && now<ball.stepStarted && volley.previousStep?.started===ball.started) ball=volley.previousStep
     if(ball.hitAt!=null && now>=ball.hitAt && volley.lastBallHit!==ball.hitAt){
         volley.lastBallHit=ball.hitAt
         new Audio(ball.hitSound).play().catch(()=>{})
@@ -2978,7 +2980,7 @@ function drawVolleyball(time){
     ctx.rotate(rotation*2*Math.PI/frames)
     ctx.drawImage(silhouetteMask(sprite),-diameter/2,-diameter/2,diameter,diameter)
     ctx.restore()
-    const count=volleyballCount(ball,now)
+    const count=board.redAI && board.blueAI ? 0 : volleyballCount(ball,now)
     if(count && scale>0){
         const color=board.servePreview.colors[count>=4?0:count>=2?1:2]
         ctx.save()
@@ -3011,14 +3013,28 @@ function volleyballPose(ball,now,{ease,launch,frames=48}){
     const toss=ball.kind==="overpass" || ball.kind==="set"
     const lob=toss || ball.kind==="serve_sky"
     const returning=ball.kind==="block" || ball.kind==="dump" || ball.kind==="quickset" || toss
-    const remaining=lob?1-progress*progress*(3-2*progress):(1-progress)**ease
-    const fraction=(ball.steps-remaining)/ball.momentum
     const age=Math.max(0,now-ball.started-(ball.tossDelay??0))
     const contact=returning?(ball.centerTime??0):ball.runFrom?launch.jumpContact:launch.contact
     const duration=(lob?launch.rise:launch.flight)-(ball.centerTime??0)
     const flight=toss && !contact?1:clamp((age-contact)/duration,0,1)
+    let travel=1-(1-flight)**ease
+    let steps=ball.steps
+    if(ball.glide){
+        const [release,pace,lead]=ball.glide
+        travel=clamp((age-contact)/(release-contact),0,1)
+        let end=ball.started+release
+        if(ball.stepStarted!=null){
+            end=ball.stepStarted+ball.duration
+            steps-=(1-lead)*(1-progress)
+        }
+        const delay=Math.max(0,now-end)
+        steps=Math.min(ball.momentum,steps+delay/(pace+2*delay))
+    }else{
+        steps-=lob?1-progress*progress*(3-2*progress):(1-progress)**ease
+    }
+    const fraction=steps/ball.momentum
     const impact=ball.impactAt!=null && now>=ball.impactAt
-    let [x,y]=impact ? (ball.netPoint??ball.destination) : ball.origin.map((v,i)=>flight<1 ? v+(ball.start[i]-v)*(1-flight)**ease : v+(ball.destination[i]-v)*fraction)
+    let [x,y]=impact ? (ball.netPoint??ball.destination) : ball.origin.map((v,i)=>travel<1 ? v+(ball.start[i]-v)*(1-travel) : v+(ball.destination[i]-v)*fraction)
     if(ball.missSwerve!=null && !impact){
         const p=clamp((age-contact)/(ball.impactAt-ball.started-contact),0,1)
         if(ball.floatBreak!=null){
@@ -3031,7 +3047,7 @@ function volleyballPose(ball,now,{ease,launch,frames=48}){
             x=ball.start[0]+(ball.destination[0]-ball.start[0])*p-ball.direction[1]*drift
             y=ball.start[1]+(ball.destination[1]-ball.start[1])*p+ball.direction[0]*drift
         }
-    }else if(ball.swerve && flight>=1 && !impact){
+    }else if(ball.swerve && travel>=1 && !impact){
         const [previous,current]=ball.swerve
         const blend=progress*progress*(3-2*progress)
         const offset=previous+(current-previous)*blend
@@ -3040,7 +3056,6 @@ function volleyballPose(ball,now,{ease,launch,frames=48}){
     }
     let scale=returning?1:easeOutBack(age/launch.pop,launch.overshoot)
     if(ball.heldScale!=null) scale=ball.heldScale+(1-ball.heldScale)*scale
-    const travel=1-(1-flight)**ease
     if(ball.arc && age>=contact && !impact){
         const [peak,apex,clear,end]=ball.arc
         const distance=ball.missSwerve!=null ? clamp((age-contact)/(ball.impactAt-ball.started-contact),0,1) : travel+fraction*ball.momentum
