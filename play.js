@@ -319,7 +319,7 @@ function connect() {
     }
 }
 function movementAction(kind){
-    return kind==="move" || kind==="hold" || kind==="dive" || kind==="jump_spike"
+    return kind==="move" || kind==="hold" || kind==="dive" || kind==="jump_spike" || kind==="scoot"
 }
 function movementBusy(){
     return board.movementLocked??board.busy
@@ -1028,7 +1028,7 @@ function update(next,actor) {
     drawSetFade(performance.now())
     const aiLaunch=board.volleyball && board.ball && (board.redAI || board.blueAI) && board.units.some(u=>
         u.id===board.ball.server && (u.volleyballTeam==="volleyball_red"?board.redAI:board.blueAI))
-    if(board.volleyball && (!!board.ball!==!!previous?.ball) && ((menu && !aiLaunch) || aimingServe() || aimingLeap())) closeMenu()
+    if(board.volleyball && (!!board.ball!==!!previous?.ball) && ((menu && !aiLaunch) || aimingServe() || aimingLeap() || target==="scoot")) closeMenu()
     if(board.reaction==null) normalUnits=board.units
     else if(mapChanged) normalUnits=[]
     if(fresh && !actor) seatMessage("spectate")
@@ -1124,7 +1124,7 @@ function update(next,actor) {
         }
         if(previous.attack && !next.attack) animation=null
         const jumpStep=next.ball?.runFrom && next.ball.started!==previous.ball?.started && moved?.id===next.ball.server
-        if(moved && !playerSteps.has(moved.id) && !next.setFade && !next.volleyMove && moved.id!==next.redMove?.id && !jumpStep && !swaps.some(s=>s.id===moved.id) && !next.grapples?.some(g=>g.id===moved.id && g.kind==="drag")){
+        if(moved && moved.id!==next.ball?.smack?.id && !playerSteps.has(moved.id) && !next.setFade && !next.volleyMove && moved.id!==next.redMove?.id && !jumpStep && !swaps.some(s=>s.id===moved.id) && !next.grapples?.some(g=>g.id===moved.id && g.kind==="drag")){
             const old=previous.units.find(v=>v.id===moved.id)
             animation={id:moved.id,from:pos(old),fromCell:[old.x,old.y],at:performance.now()}
         }
@@ -2418,7 +2418,9 @@ function drawUnitToken(u,p,portrait,radius,time,elapsed,shadow=false){
         ctx.lineWidth=2
         circle(p,radius);ctx.stroke()
     }
-    const squish=proneScale(u,time)
+    const motion=playerSteps.get(u.id)?.pose??(volley?.redMove?.id===u.id?volley.redPose:volley?.move?.id===u.id?volley.pose:null)
+    const cheer=volley?.celebrationPoses?.[u.id]
+    const squish=cheer?.[3]??motion?.[2]??proneScale(u,time)
     if(!shadow) visiblePoses.set(u.id,{p,portrait,radius,squish,alpha:ctx.globalAlpha})
     ctx.save()
     ctx.translate(...p)
@@ -2428,7 +2430,9 @@ function drawUnitToken(u,p,portrait,radius,time,elapsed,shadow=false){
             -spinWindupAngle+(360+spinWindupAngle)*easeOutBack(t/spinTime,1)
         ctx.rotate(angle*rad)
     }
-    const lift=playerSteps.get(u.id)?.pose?.[1]??(volley?.redMove?.id===u.id?volley.redPose[1]:volley?.move?.id===u.id?volley.pose[1]:1)
+    let lift=cheer?.[2]??motion?.[1]??1
+    const jump=board.netJumps?.[u.id]
+    if(jump) lift=Math.max(lift,netJumpScale(jump,time))
     ctx.scale(radius/20*lift,radius/20*squish*lift)
     if(sporeClouds.length){
         const slam=sporeClouds.findLast(c=>c.id===u.id && board.sporeEffects?.[c.kind]?.squash)
@@ -2656,14 +2660,25 @@ function fillMoveMarkers(markers){
     }
 }
 function drawMoveMarkers(giganticCells){
-    if(target!=="move" && !aimingLeap()) return
-    const key=aimingLeap()?me.diveCells:me
+    if(target!=="move" && !aimingLeap() && target!=="scoot") return
+    if(target==="scoot"){
+        if(!me.scootCells) return
+        ctx.save()
+        ctx.strokeStyle="#8ce5cf"
+        ctx.lineWidth=3
+        for(const id of me.scootWall){
+            const u=board.units[id]
+            ctx.stroke(hex(u.x,u.y))
+        }
+        ctx.restore()
+    }
+    const key=target==="scoot"?me.scootCells:aimingLeap()?me.diveCells:me
     const cached=moveMarkerCache.get(key)
     if(cached && cached.layered===!!giganticCells){
         fillMoveMarkers(cached.markers)
         return cached.foregroundMarkers
     }
-    const cells=aimingLeap() ? me.diveCells : me.moveCells ? me.moveCells.flat() : me.moves
+    const cells=target==="scoot"?me.scootCells:aimingLeap() ? me.diveCells : me.moveCells ? me.moveCells.flat() : me.moves
     const normal=me.moveUsesKi?"#ffd700be":"#2ecc71be"
     const markers=new Map()
     let foregroundMarkers
@@ -2756,7 +2771,10 @@ const playerSteps=new Map()
 function syncPlayerSteps(next,fresh,time){
     if(fresh || next.setFade) playerSteps.clear()
     if(next.setFade) return
-    for(const id of playerSteps.keys()) if(!next.playerMoves?.some(m=>m.id===id)) playerSteps.delete(id)
+    for(const [id,move] of playerSteps){
+        if(move.diveContact && volley && next.ball && volleyTime(time)<move.started+move.duration) continue
+        if(!next.playerMoves?.some(m=>m.id===id)) playerSteps.delete(id)
+    }
     for(const move of next.playerMoves??[]){
         if(!move.bump && next.grapples?.some(g=>g.id===move.id && g.kind==="drag")){
             playerSteps.delete(move.id)
@@ -2777,53 +2795,123 @@ function updatePlayerSteps(time,gameNow){
         if(board.reaction==null) redraw()
     }
 }
+function playSqueak(clip){
+    new Audio("audio/volleyball/squeak-"+clip+".wav").play().catch(()=>{})
+}
 function syncVolleyball(next,previous,fresh,time){
     if(!next.volleyball){
         volley=null
         return
     }
+    const ball=next.ball??next.serveDribble??null
     const clock=next.ballClock??0
     const sent=next.volleySent??clock
     if(fresh || !volley){
         volley={at:time-clock*1000,offset:time-sent*1000}
+        if(next.ball?.hitAt<=clock) volley.lastBallHit=next.ball.hitAt
     }else{
-        const newBall=next.ball && next.ball.started!==previous.ball?.started
+        const newBall=ball && ball.started!==(previous.ball??previous.serveDribble)?.started
         const newMove=next.volleyMove && next.volleyMove.started!==previous.volleyMove?.started
         const newRedMove=next.redMove && next.redMove.started!==previous.redMove?.started
+        for(const [kind,[at,clip]] of Object.entries(next.courtSounds??{})){
+            if(previous.courtSounds?.[kind]?.[0]!==at) new Audio(clip).play().catch(()=>{})
+        }
+        if(next.landing && next.landing[0]!==previous.landing?.[0]){
+            new Audio(next.landing[1]).play().catch(()=>{})
+        }
+        if(newBall && ball.squeak) playSqueak(ball.squeak)
+        if(newRedMove && next.redMove.squeak) playSqueak(next.redMove.squeak)
+        for(const move of next.playerMoves??[]){
+            if(move.squeak && !previous.playerMoves?.some(old=>old.id===move.id && old.started===move.started)){
+                if(move.started>clock) setTimeout(()=>playSqueak(move.squeak),(move.started-clock)*1000)
+                else playSqueak(move.squeak)
+            }
+        }
         const resumed=previous.reaction!=null && next.reaction==null
         const stepped=next.ball?.stepStarted!=null && next.ball.stepStarted!==previous.ball?.stepStarted
         if(next.volleySent!=null && next.volleySent!==previous.volleySent){
             volley.offset=Math.min(volley.offset,time-sent*1000)
         }
         if(newBall || newMove || newRedMove || resumed || stepped){
-            const start=newBall?next.ball.started:newMove?next.volleyMove.started:newRedMove?next.redMove.started:stepped?next.ball.stepStarted:previous.ballClock
+            const start=newBall?ball.started:newMove?next.volleyMove.started:newRedMove?next.redMove.started:stepped?next.ball.stepStarted:previous.ballClock
             const delay=next.volleySent==null?0:clamp((time-volley.offset)/1000-sent,0,.12)
             const playback=Math.max(start,clock+delay-.12)
             volley.at=time-playback*1000
         }
     }
+    if(ball?.dribbles && volley.dribbleAt!==(ball.impactAt??ball.started)){
+        volley.dribbleAt=ball.impactAt??ball.started
+        volley.dribbles=ball.dribbles.filter(([at])=>!fresh || at>clock).map(([at,clip,volume])=>{
+            const audio=new Audio(clip)
+            audio.volume=volume
+            return {at,audio}
+        })
+    }
     if(next.setFade) volley.fadeAt=time
+    const celebration=next.setFade?.celebration??next.ball?.celebration
+    if(celebration && volley.celebrationAt!==celebration.started){
+        volley.celebrationAt=celebration.started
+        volley.cheers=celebration.sounds.filter(([at])=>!fresh || celebration.started+at>clock).map(([at,clip,volume])=>{
+            const audio=new Audio(clip)
+            audio.volume=volume
+            return {at,audio}
+        })
+    }
+    if(!celebration) volley.celebrationPoses=null
     if(next.redMove) volley.redMove=next.redMove
     if(next.volleyMove && !next.playerMoves){
         volley.move=next.volleyMove
         volley.bump=next.bump
     }
-    if(next.ball || volley.ball?.impactAt==null) volley.ball=next.ball
+    if(ball || volley.ball?.impactAt==null) volley.ball=ball
 }
 function volleyTime(time){
     const now=(time-volley.at)/1000
     return board.reaction!=null?Math.min(now,board.ballClock):now
 }
+function netJumpScale(jump,time){
+    const [start,drop,hitter,lead]=jump
+    const {netRise,netFall,netScale}=board.servePreview.launch
+    const now=volleyTime(time)
+    if(now<start){
+        redraw()
+        return 1
+    }
+    if(now>=drop+netFall) return 1
+    const paused=board.reaction===hitter?Math.max(0,(time-volley.at)/1000-board.ballClock):lead
+    const rise=Math.min(1,(now-start+paused)/netRise)
+    const fall=Math.max(0,(now-drop)/netFall)
+    if(rise<1 || board.reaction==null) redraw()
+    return 1+(netScale-1)*(1-(1-rise)**2)*(1-fall**2)
+}
 function volleyMovePose(move,bump,now,ease){
-    const t=clamp((now-move.started)/move.duration,0,1)
-    let reach
-    if(bump){
+    const elapsed=now-move.started
+    if(move.slide && elapsed>move.receiveTime){
+        const t=clamp((elapsed-move.receiveTime)/(move.duration-move.receiveTime),0,1)
+        const p=move.destination.map((v,i)=>v+(move.slide[i]-v)*t*(2-t))
+        return [p,1,board.servePreview.proneHeight]
+    }
+    const t=clamp(elapsed/(move.receiveTime??move.duration),0,1)
+    let reach,squish
+    if(move.diveContact){
+        const contact=move.diveContact
+        reach=t*(1+.4*(1-t))
+        squish=1-(1-board.servePreview.proneHeight)*Math.min(1,t/contact)**2
+    }else if(bump){
         reach=bump.reach*(t<bump.contact?(t/bump.contact)**2:1-easeOutBack((t-bump.contact)/(1-bump.contact),bump.overshoot))
     }else{
         reach=move.hover?t*t*(3-2*t):1-(1-t)**ease
     }
     const p=move.origin.map((v,i)=>v+(move.destination[i]-v)*reach)
-    return [p,1+move.lift*Math.sin(Math.PI*t)]
+    return [p,1+move.lift*Math.sin(Math.PI*t),squish]
+}
+function serveRecoilPose(ball,now,launch){
+    const {origin,end,down}=ball.smack
+    const p=clamp((now-ball.impactAt)/launch.recoil,0,1)
+    const peak=launch.recoilPeak
+    const reach=down?easeOutBack(p,launch.recoilOvershoot):
+        p<peak?1-(1-p/peak)**3:1-easeOutBack((p-peak)/(1-peak),launch.recoilOvershoot)
+    return origin.map((v,i)=>v+(end[i]-v)*reach)
 }
 function servePosition(p,time){
     const {launch:a}=board.servePreview
@@ -2862,6 +2950,14 @@ function drawVolleyball(time){
     if(!ball) return
     const {image,size,launch,frames=48}=board.servePreview
     const now=volleyTime(time)
+    if(ball.hitAt!=null && now>=ball.hitAt && volley.lastBallHit!==ball.hitAt){
+        volley.lastBallHit=ball.hitAt
+        new Audio(ball.hitSound).play().catch(()=>{})
+    }
+    while(volley.dribbles?.length && volley.dribbleAt===(ball.impactAt??ball.started) && now>=volley.dribbles[0].at){
+        const {at,audio}=volley.dribbles.shift()
+        if(now-at<.1) audio.play().catch(()=>{})
+    }
     if(ball.impactAt!=null && now>=ball.impactAt+(ball.aftermath??(launch.netGrow+launch.netShrink))){
         volley.ball=null
         return
@@ -2907,11 +3003,15 @@ function volleyballCount(ball,now){
     return ball.momentum-ball.steps+Number(moving)
 }
 function volleyballPose(ball,now,{ease,launch,frames=48}){
+    if(ball.kind==="dribble"){
+        const [x,y,spin,scale]=celebrationPose(ball.track,now-ball.started)
+        return {x,y,spin:Math.round(spin)%frames,scale,stretch:1}
+    }
     const progress=ball.stepStarted==null?1:clamp((now-ball.stepStarted)/ball.duration,0,1)
     const toss=ball.kind==="overpass" || ball.kind==="set"
     const lob=toss || ball.kind==="serve_sky"
     const returning=ball.kind==="block" || ball.kind==="dump" || ball.kind==="quickset" || toss
-    const remaining=ball.aiHold?1-progress:lob?1-progress*progress*(3-2*progress):(1-progress)**ease
+    const remaining=lob?1-progress*progress*(3-2*progress):(1-progress)**ease
     const fraction=(ball.steps-remaining)/ball.momentum
     const age=Math.max(0,now-ball.started-(ball.tossDelay??0))
     const contact=returning?(ball.centerTime??0):ball.runFrom?launch.jumpContact:launch.contact
@@ -2921,10 +3021,16 @@ function volleyballPose(ball,now,{ease,launch,frames=48}){
     let [x,y]=impact ? (ball.netPoint??ball.destination) : ball.origin.map((v,i)=>flight<1 ? v+(ball.start[i]-v)*(1-flight)**ease : v+(ball.destination[i]-v)*fraction)
     if(ball.missSwerve!=null && !impact){
         const p=clamp((age-contact)/(ball.impactAt-ball.started-contact),0,1)
-        const end=ball.netPoint??ball.destination
-        const drift=ball.missSwerve*Math.sin(Math.PI*p)*Math.sin(2*Math.PI*p)
-        x=ball.start[0]+(end[0]-ball.start[0])*p-ball.direction[1]*drift
-        y=ball.start[1]+(end[1]-ball.start[1])*p+ball.direction[0]*drift
+        if(ball.floatBreak!=null){
+            const turn=Math.max(0,(p-ball.floatBreak)/(1-ball.floatBreak))
+            const travel=p+.22*p*(1-p)
+            x=ball.start[0]+(ball.origin[0]-ball.start[0])*travel
+            y=ball.start[1]+(ball.origin[1]-ball.start[1])*travel+ball.missSwerve*turn**2*(2-turn)
+        }else{
+            const drift=ball.missSwerve*Math.sin(Math.PI*p)*Math.sin(2*Math.PI*p)
+            x=ball.start[0]+(ball.destination[0]-ball.start[0])*p-ball.direction[1]*drift
+            y=ball.start[1]+(ball.destination[1]-ball.start[1])*p+ball.direction[0]*drift
+        }
     }else if(ball.swerve && flight>=1 && !impact){
         const [previous,current]=ball.swerve
         const blend=progress*progress*(3-2*progress)
@@ -2933,20 +3039,20 @@ function volleyballPose(ball,now,{ease,launch,frames=48}){
         y+=ball.direction[0]*offset
     }
     let scale=returning?1:easeOutBack(age/launch.pop,launch.overshoot)
-    if(lob){
-        const rise=1-(1-flight)**3
-        const height=clamp((ball.momentum-2)/5,0,1)
-        const peak=launch.peak+(launch.skyPeak-launch.peak)*height
-        scale+=(peak-1)*rise*(1-fraction*fraction)
-    }else if(ball.kind==="dump" && ball.roll!=null){
-        scale+=.5*(launch.peak-1)*(1-(1-flight)**3)*(1-fraction*fraction)
+    if(ball.heldScale!=null) scale=ball.heldScale+(1-ball.heldScale)*scale
+    const travel=1-(1-flight)**ease
+    if(ball.arc && age>=contact && !impact){
+        const [peak,apex,clear,end]=ball.arc
+        const distance=ball.missSwerve!=null ? clamp((age-contact)/(ball.impactAt-ball.started-contact),0,1) : travel+fraction*ball.momentum
+        const span=distance<apex?apex:end-apex
+        const arc=1-((distance-apex)/span)**2
+        const fall=Math.max(0,(distance-clear)/(end-clear))
+        scale=1+(peak-1)*arc-(1-launch.floorScale)*fall**2
     }
     if(ball.kind==="serve_normal" && !ball.tossDelay && !impact){
-        const travel=1-(1-flight)**ease
         const p=ball.roll!=null?(travel+fraction*ball.momentum)/(ball.momentum+1):travel
         const arc=4*p*(1-p)
         y-=launch.normalLift*arc
-        scale+=.2*arc
     }
     if(ball.pickup && age<contact && !impact){
         const p=age/contact
@@ -2962,30 +3068,77 @@ function volleyballPose(ball,now,{ease,launch,frames=48}){
         y=ball.runFrom[1]+(ball.start[1]-ball.runFrom[1])*reach
         scale*=1+p*(1-p)
     }
+    if(ball.smack && age>=contact && !impact){
+        const p=Math.min(1,(age-contact)/(ball.impactAt-ball.started-contact))
+        x=ball.start[0]+(ball.destination[0]-ball.start[0])*p
+        y=ball.start[1]+(ball.destination[1]-ball.start[1])*p
+        scale=1+.36*p*(1-p)
+    }
     let spin=Math.floor(age*frames/ball.spin)%frames
     let stretch=1
     if(impact && ball.rollTo){
-        const t=now-ball.impactAt
-        const fall=clamp(t/launch.drop,0,1)
-        const roll=clamp((t-launch.drop)/launch.rollTime,0,1)
-        const travel=roll*(2-roll)
-        x=ball.start[0]+(ball.rollTo[0]-ball.start[0])*travel
-        y=ball.start[1]+(ball.rollTo[1]-ball.start[1])*travel+launch.ballSize*.65*fall**2*(1-travel)
-        spin=Math.floor((age-t)/ball.spin*frames+travel*frames*.5)%frames
-        scale=1-.25*fall**2
+        const elapsed=now-ball.impactAt
+        const carry=ball.dropCarry
+        let distance,height=0
+        if(elapsed<ball.dropFlight){
+            const p=elapsed/ball.dropFlight
+            distance=carry*p
+            height=1-p*p
+            if(ball.dropKind==="weak" || ball.smack) height+=2.4*p*(1-p)
+        }else{
+            let t=elapsed-ball.dropFlight
+            const p=Math.min(1,t/(ball.aftermath-ball.dropFlight))
+            distance=carry+(1-carry)*p*(2-p)
+            for(const hop of ball.hops){
+                if(t<hop){
+                    height=ball.rebound*t*(hop-t)/launch.drop**2
+                    break
+                }
+                t-=hop
+            }
+        }
+        const offset=ball.dropFlight?launch.floorOffset:0
+        x+=(ball.rollTo[0]-x)*distance
+        y+=(ball.rollTo[1]-y-offset)*distance+offset-launch.floorOffset*height
+        spin=(Math.floor(((age-elapsed)/ball.spin+ball.rollSpin*distance)*frames)%frames+frames)%frames
+        scale=launch.floorScale+(1-launch.floorScale)*height
     }else if(impact){
         const t=now-ball.impactAt
         const p=clamp((t-launch.netGrow)/launch.netShrink,0,1)
-        scale=t<launch.netGrow ? 1+(launch.netPeak-1)*(1-(1-t/launch.netGrow)**2) : launch.netPeak*(1-p*p*(3-2*p))
+        const base=ball.arc?launch.floorScale:1
+        scale=t<launch.netGrow ? base+(launch.netPeak-base)*(1-(1-t/launch.netGrow)**2) : launch.netPeak*(1-p*p*(3-2*p))
     }
-    if(!ball.rollTo && (ball.kind==="serve_jump" || ball.kind==="spike" || ball.kind==="quickset") && !ball.tossDelay){
+    if((!ball.rollTo || ball.dropKind==="floor" || ball.dropKind==="net") && (ball.kind==="serve_jump" || ball.kind==="spike" || ball.kind==="quickset") && !ball.tossDelay){
         const start=ball.started+contact
         if(now>start && !impact){
             const p=Math.min(.25,(now-start)/Math.min(launch.flight,(ball.impactAt??Infinity)-start))
-            stretch=1+launch.stretch*(256/27)*p*(1-p)**3
+            const strength=ball.arc?clamp((scale-launch.floorScale)/(1-launch.floorScale),0,1):1
+            stretch=1+launch.stretch*(256/27)*p*(1-p)**3*strength
         }
     }
     return {x,y,spin,scale,stretch}
+}
+function celebrationPose(track,age){
+    let previous=track[0]
+    for(let i=1;i<track.length;i++){
+        const frame=track[i]
+        if(age<frame[0]){
+            const p=Math.max(0,(age-previous[0])/(frame[0]-previous[0]))
+            return previous.slice(1).map((v,j)=>v+(frame[j+1]-v)*p)
+        }
+        previous=frame
+    }
+    return previous.slice(1)
+}
+function updateCelebration(celebration,now){
+    const age=now-celebration.started
+    if(age<0) return
+    volley.celebrationPoses={}
+    for(const id in celebration.tracks) volley.celebrationPoses[id]=celebrationPose(celebration.tracks[id],age)
+    while(volley.cheers.length && volley.cheers[0].at<=age){
+        const {at,audio}=volley.cheers.shift()
+        if(age-at<.12) audio.play().catch(()=>{})
+    }
 }
 function drawSetFade(time){
     const overlay=$("setFade")
@@ -2994,6 +3147,7 @@ function drawSetFade(time){
     if(!transition) return
     const {started,fade,hold,ready}=transition
     const elapsed=board.ballClock-started+Math.max(0,(time-volley.fadeAt)/1000)
+    if(transition.celebration) updateCelebration(transition.celebration,started+elapsed)
     const progress=clamp((ready?2*fade+hold-elapsed:elapsed)/fade,0,1)
     overlay.style.opacity=progress*progress*(3-2*progress)
     if(ready?progress>0:progress<1) redraw()
@@ -3062,6 +3216,7 @@ function draw(time){
     const labels=[]
     const hitTime=board.reaction!=null?reactionStart:time
     const gameNow=volley?volleyTime(time):0
+    if(board.ball?.celebration) updateCelebration(board.ball.celebration,gameNow)
     updatePlayerSteps(time,gameNow)
     if(volley && board.reaction!=null && gameNow<board.ballClock) redraw()
     if(volley?.redMove && gameNow>=volley.redMove.started+volley.redMove.duration) volley.redMove=null
@@ -3076,7 +3231,9 @@ function draw(time){
     }
     for(const u of board.units){
         let p=playerSteps.get(u.id)?.pose?.[0]??(volley?.redMove?.id===u.id?volley.redPose[0]:volley?.move?.id===u.id?volley.pose[0]:pos(u))
+        if(volley?.celebrationPoses?.[u.id]) p=volley.celebrationPoses[u.id].slice(0,2)
         if(board.ball?.server===u.id && !board.ball.steps && (board.ball.centerTime!=null || board.ball.kind.startsWith("serve_") || board.ball.kind==="spike")) p=servePosition(p,time)
+        if(board.ball?.smack?.id===u.id && gameNow>=board.ball.impactAt) p=serveRecoilPose(board.ball,gameNow,board.servePreview.launch)
         let leavingGiant=false
         const shadow=hiddenTokens.has(u.id) && u.hp>0 && !u.exploded && (board.attack?.id===u.id || whipCaster(u))
         if(hiddenTokens.has(u.id) && !shadow){
@@ -3413,6 +3570,7 @@ function aimingLeap(){
 function validAim(){
     if(target==="return_target") return board.reaction===me.id && !!board.returnTiles?.length
     if(aimingServe()) return board.volleyball && (target==="serve_jump"?me.canJumpServe:me.canServe)
+    if(target==="scoot") return !!me.scootCells?.length
     if(aimingLeap()) return !!me.diveCells?.length && (target==="dive" || me.canJumpSpike)
     if(target==="move") return me.moves.length>0
     const option=aimOption()
@@ -3439,6 +3597,7 @@ function volleyballButtons(){
     if(menu==="volleyball_move" || me.movementOnly) return [
         ...me.movementOnly?[]:[["Cancel",()=>wheel("main"),true]],
         ["Reposition",()=>aim("move"),!!me.moves.length,board.freeMovement?null:"("+me.speed+"ft)"],
+        ...(me.scootCells?.length?[["Scoot",()=>aim("scoot"),true]]:[]),
         ...(board.ball?[
             ["Hold",()=>send("hold"),me.canHold],
             ["Dive",()=>aim("dive"),!!me.diveCells.length],
@@ -3540,7 +3699,7 @@ function aimOption(){
 }
 function cancelAim(){
     if((board.redirect || board.returnTiles?.length) && board.reaction===me.id) return
-    if(board.volleyball && board.ball && (target==="move" || aimingLeap())) return wheel("volleyball_move")
+    if(board.volleyball && board.ball && (target==="move" || aimingLeap() || target==="scoot")) return wheel("volleyball_move")
     if(target) wheel(aimingServe()?"serve":target==="move"?"main":wheelOptions().attackPages?.[target]??aimOption()?.menu??"attacks")
     else closeMenu()
 }
@@ -3577,8 +3736,9 @@ function tap(p){
         send(target,{x:cell[0],y:cell[1]})
         return
     }
-    if(aimingLeap()){
-        const cell=me.diveCells.find(([x,y])=>hitTest.isPointInPath(hex(x,y),...at))
+    if(aimingLeap() || target==="scoot"){
+        const cells=target==="scoot"?me.scootCells:me.diveCells
+        const cell=cells?.find(([x,y])=>hitTest.isPointInPath(hex(x,y),...at))
         if(!cell) return cancelAim()
         send(target,{x:cell[0],y:cell[1]})
         return
